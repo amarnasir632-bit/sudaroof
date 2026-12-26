@@ -478,5 +478,50 @@ const recv = (t, item, qty, receipt, expiry) => L.receive(t.st, t.us,
     const SX = L.createState(); L.updateSettings(SX, SX.users[0], { pin: '9876', userPin: '9876' }); });
 }
 
+
+// ===== homeStats: تعريف نابليون للرئيسية =====
+{
+  const SH = L.createState(), adH = SH.users[0], usH = SH.users[1];
+  const aH = L.addItem(SH, adH, { name: 'متوفر رئيسي', unit: 'جردل', hasExpiry: true });
+  const bH = L.addItem(SH, adH, { name: 'نافد', unit: 'جردل', hasExpiry: true });
+  const cH = L.addItem(SH, adH, { name: 'منتهي فقط', unit: 'جردل', hasExpiry: true });
+  const dH = L.addItem(SH, adH, { name: 'متوفر خرطوم', unit: 'رول', hasExpiry: false });
+  L.receive(SH, usH, { itemId: aH.id, warehouseId: 'w1', qty: 5, receiptNo: 'H1', expiry: '2030-01-01' });
+  L.receive(SH, usH, { itemId: cH.id, warehouseId: 'w1', qty: 3, receiptNo: 'H2', expiry: '2020-01-01' });
+  L.receive(SH, usH, { itemId: dH.id, warehouseId: 'w2', qty: 2, receiptNo: 'H3' });
+  SH.batches.push({ id: 'hb-unknown', itemId: aH.id, warehouseId: 'w2', qty: 4, unknownExpiry: true,
+    expiry: '2099-12-31', receivedAt: '2026-01-01', source: 'opening' });
+  L.addItem(SH, adH, { name: 'مركب لا يُعد', unit: 'نظام', composite: true,
+    components: [{ itemId: aH.id, qty: 1 }, { itemId: dH.id, qty: 1 }] });
+  const hs = L.homeStats(SH);
+  ok('homeStats أصناف مفردة فقط بلا مركب', hs.singularItems === 4);
+  ok('homeStats متوفر قابل للصرف في أي مخزن والمنتهي نافد', hs.availableItems === 2 && hs.outItems === 2);
+  ok('homeStats مجهول الصلاحية دفعات موحد مع تنبيه الإعداد', hs.unknownBatches === 1 && hs.unknownItems === 1);
+  ok('homeStats تفصيل المخزنين', hs.perWarehouse[0].availableItems === 1 &&
+    hs.perWarehouse[1].availableItems === 2 && hs.perWarehouse[1].unknownBatches === 1);
+  const appSrc = require('fs').readFileSync('app.js', 'utf8');
+  ok('الرئيسية: خطر قبل البلاطات وشريط حالة وزر إكمال الإعداد',
+    appSrc.indexOf('دفعة منتهية الصلاحية ومجمدة') < appSrc.indexOf('class="tiles"') &&
+    appSrc.includes('statstrip') && appSrc.includes('إكمال الإعداد') &&
+    appSrc.includes('صنف مفرد متوفر'));
+}
+
+
+{
+  const SF = L.createState(), adF = SF.users[0], usF = SF.users[1];
+  const aF = L.addItem(SF, adF, { name: 'متوفر فلتر', unit: 'جردل', hasExpiry: true });
+  const cF = L.addItem(SF, adF, { name: 'منتهي فلتر', unit: 'جردل', hasExpiry: true });
+  const dF = L.addItem(SF, adF, { name: 'خرطوم فلتر', unit: 'رول', hasExpiry: false });
+  L.receive(SF, usF, { itemId: aF.id, warehouseId: 'w1', qty: 5, receiptNo: 'F1', expiry: '2030-01-01' });
+  L.receive(SF, usF, { itemId: cF.id, warehouseId: 'w1', qty: 3, receiptNo: 'F2', expiry: '2020-01-01' });
+  L.receive(SF, usF, { itemId: dF.id, warehouseId: 'w2', qty: 2, receiptNo: 'F3' });
+  L.addItem(SF, adF, { name: 'مركب فلتر', unit: 'نظام', composite: true,
+    components: [{ itemId: aF.id, qty: 1 }, { itemId: dF.id, qty: 1 }] });
+  const hsF = L.homeStats(SF);
+  ok('عدد بلاطة المتوفر يطابق قائمتها', L.searchSort(SF, '', 'name', 'asc', 'available').length === hsF.availableItems);
+  ok('عدد بلاطة النافد يطابق قائمتها والمنتهي فيها', L.searchSort(SF, '', 'name', 'asc', 'out').length === hsF.outItems &&
+    L.searchSort(SF, '', 'name', 'asc', 'out')[0].item.id === cF.id);
+}
+
 console.log('\nالمجموع النهائي: ' + pass + ' pass, ' + fail + ' fail');
 process.exit(fail ? 1 : 0);

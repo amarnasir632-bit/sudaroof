@@ -323,7 +323,7 @@ function setupProgress() {
 function updateSetupProgress() {
   const el = $('setupProgress'); if (!el) return;
   const p = setupProgress();
-  el.textContent = 'التقدم: ' + p.done + ' من ' + p.total + ' صنف له تاريخ صلاحية';
+  el.textContent = 'التقدم: ' + p.done + ' من ' + p.total + ' دفعة لها تاريخ صلاحية';
 }
 function skipSetup() {
   if (act(() => L.updateSettings(S, user, { setupDone: true }), 'تم التخطي. يمكنك إكمال الإعداد لاحقًا من الإعدادات.')) go('dash');
@@ -333,15 +333,15 @@ function vSetup() {
     $('view').innerHTML = '<h2>إعداد أولي</h2><div class="card"><p>الإعداد الأولي للمدير فقط. اطلب من المدير إكماله.</p></div>'; return;
   }
   const unknown = unknownOpening();
-  const items = [...new Map(unknown.map(b => [b.itemId, S.items.find(i => i.id === b.itemId)])).values()].filter(Boolean);
   $('view').innerHTML = `<h2>إعداد أولي</h2>
     <div class="card"><p>هذه خطوة واحدة في البداية: الأرصدة الافتتاحية جاءت من ملف Excel دون تواريخ صلاحية.
     انظر إلى تاريخ الانتهاء على عبوة كل صنف واكتبه هنا، وحدّد الحد الأدنى الذي ننبّهك عنده قبل النفاد.
+    كل بطاقة دفعة واحدة في مخزن واحد، فإذا كان للصنف دفعتان ستجده مرتين باسم مخزن كل منهما.
     يمكنك ترك ما لا تعرفه الآن والعودة إليه لاحقًا من الإعدادات.</p>
-    ${items.length ? items.map(i => {
-      const b = unknown.find(x => x.itemId === i.id);
+    ${unknown.length ? unknown.map(b => {
+      const i = S.items.find(x => x.id === b.itemId) || { name: b.itemId, unit: '', min: 0 };
       return `<div class="itemcard"><div class="top"><b>${esc(i.name)}</b>
-        <span class="muted">الرصيد الافتتاحي ${b.qty} ${esc(i.unit)}</span></div>
+        <span class="muted">${esc(whName(b.warehouseId))} · الرصيد ${b.qty} ${esc(i.unit)}</span></div>
         <div class="grid"><div><label>تاريخ انتهاء الصلاحية</label>
         <input type="date" id="su_exp_${b.id}" oninput="updateSetupProgress()"></div>
         <div><label>نبّهني إذا نزل الرصيد عن</label>
@@ -372,24 +372,35 @@ function saveSetup() {
 /** الرئيسية: ماذا تريد أن تفعل؟ بلاطات كبيرة وتنبيهات. */
 function vDash() {
   const al = L.alerts(S);
+  const hs = L.homeStats(S);
   const pending = S.movements.filter(m => m.status === 'pending').length;
-  const unknown = unknownOpening().length;
+  const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
+  const perWh = hs.perWarehouse.map(x =>
+    esc(x.warehouse.name) + ': ' + x.availableItems + ' صنفًا متوفرًا').join(' · ');
   $('view').innerHTML = `
     <h2>ماذا تريد أن تفعل؟</h2>
-    ${unknown && user.role === 'admin' ? `<button class="alert" onclick="go('setup')"><b>${unknown}</b> رصيد افتتاحي بلا تاريخ صلاحية — اضغط لإكمال الإعداد الأولي</button>` : ''}
+    ${al.negative.length ? `<div class="alert bad"><b>${al.negative.length}</b> دفعة بكمية سالبة ظاهرة في الرصيد — يلزم تصحيحها من المدير قبل أي صرف منها</div>` : ''}
+    ${al.expired.length ? `<button class="alert bad" onclick="openExpiryReport('expired')"><b>${al.expired.length}</b> دفعة منتهية الصلاحية ومجمدة — اضغط لعرضها في تقرير الصلاحية</button>` : ''}
+    ${st && st.conflicts.length && user.role === 'admin'
+      ? `<button class="alert bad" onclick="go('settings')"><b>${st.conflicts.length}</b> تعارض مزامنة يحتاج قرارك — اضغط لمراجعته في الإعدادات</button>` : ''}
+    ${hs.unknownBatches && user.role === 'admin' ? `<div class="setupalert">
+      <b class="setupnum">${hs.unknownBatches}</b>
+      <span>دفعة بلا تاريخ صلاحية (${hs.unknownItems} صنفًا) — حدّد تواريخها من عبواتها حتى لا تنتهي دون تنبيه</span>
+      <button class="btn small" onclick="go('setup')">إكمال الإعداد</button></div>` : ''}
+    <div class="statstrip" role="group" aria-label="حالة المخزون">
+      <button class="stat ok" onclick="stockFilter='available';go('stock')"><b>${hs.availableItems}</b><span>صنف مفرد متوفر</span></button>
+      <button class="stat warn" onclick="${user.role === 'admin' ? "go('setup')" : "openExpiryReport('unknown')"}"><b>${hs.unknownBatches}</b><span>دفعة بلا تاريخ صلاحية</span></button>
+      <button class="stat bad" onclick="stockFilter='out';go('stock')"><b>${hs.outItems}</b><span>صنف مفرد نافد</span></button>
+    </div>
+    <p class="muted statnote">الأصناف المفردة فقط (${hs.singularItems} صنفًا) في المخزنين — ${perWh}. المتوفر يعني كمية قابلة للصرف؛ المنتهية مجمدة لا تُحسب متوفرة، والصنف المتوفر في المخزنين يُحسب في تفصيل كل منهما.</p>
     <div class="tiles">
       <button class="tile hero" onclick="go('out')"><span class="ic">${IC.out}</span><b>صرف مواد</b><span>إخراج مواد من المخزن</span></button>
       <button class="tile" onclick="go('in')"><span class="ic">${IC.in}</span><b>استلام مواد</b><span>إدخال مواد جديدة</span></button>
       <button class="tile" onclick="go('stock')"><span class="ic">${IC.stock}</span><b>عرض الرصيد</b><span>المتوفر وتاريخ صلاحيته</span></button>
       <button class="tile" onclick="go('stock');setTimeout(()=>{const i=$('stockSearch');if(i)i.focus()},60)"><span class="ic">${IC.search}</span><b>ابحث عن صنف</b><span>اكتب جزء من اسمه</span></button>
     </div>
-    ${(() => { const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
-      return st && st.conflicts.length && user.role === 'admin'
-        ? `<button class="alert bad" onclick="go('settings')"><b>${st.conflicts.length}</b> تعارض مزامنة يحتاج قرارك — اضغط لمراجعته في الإعدادات</button>` : ''; })()}
     ${pending && user.role === 'admin' ? `<button class="alert" onclick="go('adjust')"><b>${pending}</b> طلب إرجاع/تالف بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
     ${S.counts.some(c => c.status === 'draft') && user.role === 'admin' ? `<button class="alert" onclick="go('count')">جرد مسودة بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
-    ${al.negative.length ? `<div class="alert bad"><b>${al.negative.length}</b> دفعة بكمية سالبة ظاهرة في الرصيد — يلزم تصحيحها من المدير قبل أي صرف منها</div>` : ''}
-    ${al.expired.length ? `<button class="alert bad" onclick="openExpiryReport('expired')"><b>${al.expired.length}</b> دفعة منتهية الصلاحية ومجمدة — اضغط لعرضها في تقرير الصلاحية</button>` : ''}
     ${al.expiring.length ? `<button class="alert" onclick="openExpiryReport('all')"><b>${al.expiring.length}</b> دفعة قاربت صلاحيتها على الانتهاء — اضغط لعرضها بترتيب اصرف أولًا</button>` : ''}
     ${al.low.length ? `<button class="alert" onclick="stockFilter='low';go('stock')"><b>${al.low.length}</b> صنف قارب على النفاد — اضغط لعرضه</button>` : ''}
     <div class="card"><h3>آخر الحركات</h3>

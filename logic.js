@@ -742,6 +742,35 @@
     audit(S, user, 'ضبط صلاحية رصيد افتتاحي', batchId + ' حتى ' + expiry);
     return b;
   }
+
+  /**
+   * إحصاء الرئيسية (تعريف واحد ملزم للواجهة والاختبارات):
+   * - «صنف مفرد» = صنف فعّال غير مركّب (المركّب/طين A/B لا يُعدّ هنا حتى لا يُحسب مرتين).
+   * - «متوفر» = صنف مفرد كميته القابلة للصرف > 0 في مخزن واحد على الأقل
+   *   (المنتهية مجمدة فلا تدخل؛ مجهولة الصلاحية قابلة للصرف فتدخل وتُعدّ أيضًا في مجهولها).
+   * - «نافد» = صنف مفرد لا كمية قابلة للصرف له في أي مخزن.
+   * - «مجهول الصلاحية» = دفعات كميتها > 0 وعليها unknownExpiry، في المخزنين،
+   *   وهو نفس عدد تنبيه الإعداد الأولي (لا عددان مختلفان لشيء واحد).
+   * الأعداد أصناف/دفعات لا كميات، حتى لا تُجمع وحدات مختلفة.
+   */
+  function homeStats(S) {
+    const singular = S.items.filter(i => i.active && !i.composite);
+    const perWarehouse = S.warehouses.map(w => {
+      const avail = singular.filter(i => available(S, i.id, w.id) > 0).length;
+      const unknownBatches = S.batches.filter(b => b.qty > 0 && b.unknownExpiry && b.warehouseId === w.id);
+      return { warehouse: w, availableItems: avail, outItems: singular.length - avail,
+        unknownBatches: unknownBatches.length,
+        unknownItems: new Set(unknownBatches.map(b => b.itemId)).size };
+    });
+    const availableItems = singular.filter(i =>
+      S.warehouses.some(w => available(S, i.id, w.id) > 0)).length;
+    const unknownBatches = S.batches.filter(b => b.qty > 0 && b.unknownExpiry);
+    return { singularItems: singular.length, availableItems,
+      outItems: singular.length - availableItems,
+      unknownBatches: unknownBatches.length,
+      unknownItems: new Set(unknownBatches.map(b => b.itemId)).size,
+      perWarehouse };
+  }
   function alerts(S) {
     const out = { low: [], expiring: [], expired: [], negative: [], unknownExpiry: [], abImbalanced: [] };
     const limit = new Date(Date.now() + S.settings.alertDays * 864e5).toISOString().slice(0, 10);
@@ -874,8 +903,9 @@
       return { item, per, total, expiry, lastMv };
     });
     if (q) rows = rows.filter(r => r.item.name.toLowerCase().includes(q) || (r.item.category || '').toLowerCase().includes(q));
-    if (filter === 'available') rows = rows.filter(r => r.total > 0);
-    if (filter === 'out') rows = rows.filter(r => r.total <= 0);
+    // فلترا المتوفر/النافد بنفس تعريف homeStats: صنف مفرد وكمية قابلة للصرف
+    if (filter === 'available') rows = rows.filter(r => !r.item.composite && r.per.some(x => x.avail > 0));
+    if (filter === 'out') rows = rows.filter(r => !r.item.composite && !r.per.some(x => x.avail > 0));
     if (filter === 'low') rows = rows.filter(r => r.item.min > 0 && r.total <= r.item.min);
     if (filter === 'expiring') { const lim = new Date(Date.now() + S.settings.alertDays * 864e5).toISOString().slice(0, 10);
       rows = rows.filter(r => r.expiry && r.expiry <= lim); }
@@ -889,7 +919,7 @@
     deactivateItem, setItemMin, updateSettings, assertAdmin, transact, normalizeReceipt, validDate,
     receive, issue, transfer, requestAdjust, approveAdjust, createCount, approveCount, cancelCount,
     cancelMovement, undoLast, lastUndoable, setOpeningExpiry,
-    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid, verifyPin, hashPin };
+    balance, available, nearestExpiry, alerts, homeStats, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid, verifyPin, hashPin };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.Sudaroof = api;
 })(typeof window !== 'undefined' ? window : globalThis);

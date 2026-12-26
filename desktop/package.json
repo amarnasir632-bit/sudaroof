@@ -1,6 +1,6 @@
 {
   "name": "sudaroof-desktop",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "سودارووف الهندسية — نظام مخازن يعمل محليًا ويزامن عند عودة الإنترنت",
   "main": "main.js",
   "scripts": {

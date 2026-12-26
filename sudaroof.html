@@ -55,6 +55,20 @@ label{font-size:16px;display:block;margin:12px 0 6px;font-weight:700}
 .tile.hero b{color:#fff}.tile.hero span{color:#cfe0f5}.tile.hero .ic{background:#ffffff26;color:#fff}
 .alert{display:flex;gap:10px;align-items:center;width:100%;text-align:right;background:#fff7e8;border:1.5px solid #f0d9a8;border-radius:var(--radius);padding:14px 16px;font-size:16px;margin-bottom:10px;min-height:56px}
 .alert.bad{background:#fdecea;border-color:#f3c1ba}
+.statstrip{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:6px}
+.stat{background:var(--surface);border:1.5px solid var(--line);border-top:5px solid var(--line);border-radius:var(--radius);padding:14px 8px;min-height:96px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;text-align:center}
+.stat b{font-size:36px;font-weight:800;line-height:1.1}
+.stat span{color:var(--muted);font-size:14px;font-weight:700}
+.stat.ok{border-top-color:var(--green)}.stat.ok b{color:var(--green)}
+.stat.warn{border-top-color:var(--amber)}.stat.warn b{color:var(--amber)}
+.stat.bad{border-top-color:var(--red)}.stat.bad b{color:var(--red)}
+.statnote{margin:0 0 14px;font-size:14px}
+.setupalert{display:flex;align-items:center;gap:14px;background:#fff7e8;border:1.5px solid #f0d9a8;border-radius:var(--radius);padding:14px 16px;margin-bottom:12px;flex-wrap:wrap}
+.setupalert .setupnum{font-size:44px;font-weight:800;color:var(--amber);line-height:1}
+.setupalert span{flex:1;min-width:180px;font-size:16px}
+.setupalert .btn{width:auto}
+@media(max-width:560px){.stat b{font-size:30px}.stat span{font-size:13px}}
+
 .alert b{font-size:20px;font-weight:800}
 /* البحث والشرائح */
 .searchbar{position:relative;margin-bottom:12px}
@@ -991,6 +1005,35 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     audit(S, user, 'ضبط صلاحية رصيد افتتاحي', batchId + ' حتى ' + expiry);
     return b;
   }
+
+  /**
+   * إحصاء الرئيسية (تعريف واحد ملزم للواجهة والاختبارات):
+   * - «صنف مفرد» = صنف فعّال غير مركّب (المركّب/طين A/B لا يُعدّ هنا حتى لا يُحسب مرتين).
+   * - «متوفر» = صنف مفرد كميته القابلة للصرف > 0 في مخزن واحد على الأقل
+   *   (المنتهية مجمدة فلا تدخل؛ مجهولة الصلاحية قابلة للصرف فتدخل وتُعدّ أيضًا في مجهولها).
+   * - «نافد» = صنف مفرد لا كمية قابلة للصرف له في أي مخزن.
+   * - «مجهول الصلاحية» = دفعات كميتها > 0 وعليها unknownExpiry، في المخزنين،
+   *   وهو نفس عدد تنبيه الإعداد الأولي (لا عددان مختلفان لشيء واحد).
+   * الأعداد أصناف/دفعات لا كميات، حتى لا تُجمع وحدات مختلفة.
+   */
+  function homeStats(S) {
+    const singular = S.items.filter(i => i.active && !i.composite);
+    const perWarehouse = S.warehouses.map(w => {
+      const avail = singular.filter(i => available(S, i.id, w.id) > 0).length;
+      const unknownBatches = S.batches.filter(b => b.qty > 0 && b.unknownExpiry && b.warehouseId === w.id);
+      return { warehouse: w, availableItems: avail, outItems: singular.length - avail,
+        unknownBatches: unknownBatches.length,
+        unknownItems: new Set(unknownBatches.map(b => b.itemId)).size };
+    });
+    const availableItems = singular.filter(i =>
+      S.warehouses.some(w => available(S, i.id, w.id) > 0)).length;
+    const unknownBatches = S.batches.filter(b => b.qty > 0 && b.unknownExpiry);
+    return { singularItems: singular.length, availableItems,
+      outItems: singular.length - availableItems,
+      unknownBatches: unknownBatches.length,
+      unknownItems: new Set(unknownBatches.map(b => b.itemId)).size,
+      perWarehouse };
+  }
   function alerts(S) {
     const out = { low: [], expiring: [], expired: [], negative: [], unknownExpiry: [], abImbalanced: [] };
     const limit = new Date(Date.now() + S.settings.alertDays * 864e5).toISOString().slice(0, 10);
@@ -1123,8 +1166,9 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       return { item, per, total, expiry, lastMv };
     });
     if (q) rows = rows.filter(r => r.item.name.toLowerCase().includes(q) || (r.item.category || '').toLowerCase().includes(q));
-    if (filter === 'available') rows = rows.filter(r => r.total > 0);
-    if (filter === 'out') rows = rows.filter(r => r.total <= 0);
+    // فلترا المتوفر/النافد بنفس تعريف homeStats: صنف مفرد وكمية قابلة للصرف
+    if (filter === 'available') rows = rows.filter(r => !r.item.composite && r.per.some(x => x.avail > 0));
+    if (filter === 'out') rows = rows.filter(r => !r.item.composite && !r.per.some(x => x.avail > 0));
     if (filter === 'low') rows = rows.filter(r => r.item.min > 0 && r.total <= r.item.min);
     if (filter === 'expiring') { const lim = new Date(Date.now() + S.settings.alertDays * 864e5).toISOString().slice(0, 10);
       rows = rows.filter(r => r.expiry && r.expiry <= lim); }
@@ -1138,7 +1182,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     deactivateItem, setItemMin, updateSettings, assertAdmin, transact, normalizeReceipt, validDate,
     receive, issue, transfer, requestAdjust, approveAdjust, createCount, approveCount, cancelCount,
     cancelMovement, undoLast, lastUndoable, setOpeningExpiry,
-    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid, verifyPin, hashPin };
+    balance, available, nearestExpiry, alerts, homeStats, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid, verifyPin, hashPin };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.Sudaroof = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1754,7 +1798,7 @@ function setupProgress() {
 function updateSetupProgress() {
   const el = $('setupProgress'); if (!el) return;
   const p = setupProgress();
-  el.textContent = 'التقدم: ' + p.done + ' من ' + p.total + ' صنف له تاريخ صلاحية';
+  el.textContent = 'التقدم: ' + p.done + ' من ' + p.total + ' دفعة لها تاريخ صلاحية';
 }
 function skipSetup() {
   if (act(() => L.updateSettings(S, user, { setupDone: true }), 'تم التخطي. يمكنك إكمال الإعداد لاحقًا من الإعدادات.')) go('dash');
@@ -1764,15 +1808,15 @@ function vSetup() {
     $('view').innerHTML = '<h2>إعداد أولي</h2><div class="card"><p>الإعداد الأولي للمدير فقط. اطلب من المدير إكماله.</p></div>'; return;
   }
   const unknown = unknownOpening();
-  const items = [...new Map(unknown.map(b => [b.itemId, S.items.find(i => i.id === b.itemId)])).values()].filter(Boolean);
   $('view').innerHTML = `<h2>إعداد أولي</h2>
     <div class="card"><p>هذه خطوة واحدة في البداية: الأرصدة الافتتاحية جاءت من ملف Excel دون تواريخ صلاحية.
     انظر إلى تاريخ الانتهاء على عبوة كل صنف واكتبه هنا، وحدّد الحد الأدنى الذي ننبّهك عنده قبل النفاد.
+    كل بطاقة دفعة واحدة في مخزن واحد، فإذا كان للصنف دفعتان ستجده مرتين باسم مخزن كل منهما.
     يمكنك ترك ما لا تعرفه الآن والعودة إليه لاحقًا من الإعدادات.</p>
-    ${items.length ? items.map(i => {
-      const b = unknown.find(x => x.itemId === i.id);
+    ${unknown.length ? unknown.map(b => {
+      const i = S.items.find(x => x.id === b.itemId) || { name: b.itemId, unit: '', min: 0 };
       return `<div class="itemcard"><div class="top"><b>${esc(i.name)}</b>
-        <span class="muted">الرصيد الافتتاحي ${b.qty} ${esc(i.unit)}</span></div>
+        <span class="muted">${esc(whName(b.warehouseId))} · الرصيد ${b.qty} ${esc(i.unit)}</span></div>
         <div class="grid"><div><label>تاريخ انتهاء الصلاحية</label>
         <input type="date" id="su_exp_${b.id}" oninput="updateSetupProgress()"></div>
         <div><label>نبّهني إذا نزل الرصيد عن</label>
@@ -1803,24 +1847,35 @@ function saveSetup() {
 /** الرئيسية: ماذا تريد أن تفعل؟ بلاطات كبيرة وتنبيهات. */
 function vDash() {
   const al = L.alerts(S);
+  const hs = L.homeStats(S);
   const pending = S.movements.filter(m => m.status === 'pending').length;
-  const unknown = unknownOpening().length;
+  const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
+  const perWh = hs.perWarehouse.map(x =>
+    esc(x.warehouse.name) + ': ' + x.availableItems + ' صنفًا متوفرًا').join(' · ');
   $('view').innerHTML = `
     <h2>ماذا تريد أن تفعل؟</h2>
-    ${unknown && user.role === 'admin' ? `<button class="alert" onclick="go('setup')"><b>${unknown}</b> رصيد افتتاحي بلا تاريخ صلاحية — اضغط لإكمال الإعداد الأولي</button>` : ''}
+    ${al.negative.length ? `<div class="alert bad"><b>${al.negative.length}</b> دفعة بكمية سالبة ظاهرة في الرصيد — يلزم تصحيحها من المدير قبل أي صرف منها</div>` : ''}
+    ${al.expired.length ? `<button class="alert bad" onclick="openExpiryReport('expired')"><b>${al.expired.length}</b> دفعة منتهية الصلاحية ومجمدة — اضغط لعرضها في تقرير الصلاحية</button>` : ''}
+    ${st && st.conflicts.length && user.role === 'admin'
+      ? `<button class="alert bad" onclick="go('settings')"><b>${st.conflicts.length}</b> تعارض مزامنة يحتاج قرارك — اضغط لمراجعته في الإعدادات</button>` : ''}
+    ${hs.unknownBatches && user.role === 'admin' ? `<div class="setupalert">
+      <b class="setupnum">${hs.unknownBatches}</b>
+      <span>دفعة بلا تاريخ صلاحية (${hs.unknownItems} صنفًا) — حدّد تواريخها من عبواتها حتى لا تنتهي دون تنبيه</span>
+      <button class="btn small" onclick="go('setup')">إكمال الإعداد</button></div>` : ''}
+    <div class="statstrip" role="group" aria-label="حالة المخزون">
+      <button class="stat ok" onclick="stockFilter='available';go('stock')"><b>${hs.availableItems}</b><span>صنف مفرد متوفر</span></button>
+      <button class="stat warn" onclick="${user.role === 'admin' ? "go('setup')" : "openExpiryReport('unknown')"}"><b>${hs.unknownBatches}</b><span>دفعة بلا تاريخ صلاحية</span></button>
+      <button class="stat bad" onclick="stockFilter='out';go('stock')"><b>${hs.outItems}</b><span>صنف مفرد نافد</span></button>
+    </div>
+    <p class="muted statnote">الأصناف المفردة فقط (${hs.singularItems} صنفًا) في المخزنين — ${perWh}. المتوفر يعني كمية قابلة للصرف؛ المنتهية مجمدة لا تُحسب متوفرة، والصنف المتوفر في المخزنين يُحسب في تفصيل كل منهما.</p>
     <div class="tiles">
       <button class="tile hero" onclick="go('out')"><span class="ic">${IC.out}</span><b>صرف مواد</b><span>إخراج مواد من المخزن</span></button>
       <button class="tile" onclick="go('in')"><span class="ic">${IC.in}</span><b>استلام مواد</b><span>إدخال مواد جديدة</span></button>
       <button class="tile" onclick="go('stock')"><span class="ic">${IC.stock}</span><b>عرض الرصيد</b><span>المتوفر وتاريخ صلاحيته</span></button>
       <button class="tile" onclick="go('stock');setTimeout(()=>{const i=$('stockSearch');if(i)i.focus()},60)"><span class="ic">${IC.search}</span><b>ابحث عن صنف</b><span>اكتب جزء من اسمه</span></button>
     </div>
-    ${(() => { const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
-      return st && st.conflicts.length && user.role === 'admin'
-        ? `<button class="alert bad" onclick="go('settings')"><b>${st.conflicts.length}</b> تعارض مزامنة يحتاج قرارك — اضغط لمراجعته في الإعدادات</button>` : ''; })()}
     ${pending && user.role === 'admin' ? `<button class="alert" onclick="go('adjust')"><b>${pending}</b> طلب إرجاع/تالف بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
     ${S.counts.some(c => c.status === 'draft') && user.role === 'admin' ? `<button class="alert" onclick="go('count')">جرد مسودة بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
-    ${al.negative.length ? `<div class="alert bad"><b>${al.negative.length}</b> دفعة بكمية سالبة ظاهرة في الرصيد — يلزم تصحيحها من المدير قبل أي صرف منها</div>` : ''}
-    ${al.expired.length ? `<button class="alert bad" onclick="openExpiryReport('expired')"><b>${al.expired.length}</b> دفعة منتهية الصلاحية ومجمدة — اضغط لعرضها في تقرير الصلاحية</button>` : ''}
     ${al.expiring.length ? `<button class="alert" onclick="openExpiryReport('all')"><b>${al.expiring.length}</b> دفعة قاربت صلاحيتها على الانتهاء — اضغط لعرضها بترتيب اصرف أولًا</button>` : ''}
     ${al.low.length ? `<button class="alert" onclick="stockFilter='low';go('stock')"><b>${al.low.length}</b> صنف قارب على النفاد — اضغط لعرضه</button>` : ''}
     <div class="card"><h3>آخر الحركات</h3>
