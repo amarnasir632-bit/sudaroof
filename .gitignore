@@ -1,0 +1,12 @@
+# بيانات محلية وأسرار — لا ترفع أبدًا
+.env
+.env.*
+*.xlsx
+*.xls
+*.rar
+*.zip
+node_modules/
+.DS_Store
+*.log
+sudaroof-backup*.json
+*corrupt_backup*
