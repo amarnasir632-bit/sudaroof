@@ -51,7 +51,7 @@ ok('تالف معتمد خصم', L.balance(S, a.id, 'w1') === 20);
 
 // جرد
 const before = L.balance(S, a.id, 'w1');
-const count = L.createCount(S, user, 'w1', [{ itemId: a.id, actual: 18, damaged: 1 }]);
+const count = L.createCount(S, user, 'w1', [{ itemId: a.id, actual: 18, damaged: 1 }], 'أمين المخزن');
 ok('جرد مسودة لا يغير الرصيد', L.balance(S, a.id, 'w1') === before);
 ok('حساب الجرد: صافي 17 فرق -3', count.lines[0].net === 17 && count.lines[0].diff === -3);
 L.approveCount(S, admin, count.id, 'أمين المخزن');
@@ -74,7 +74,7 @@ throws('مخزن غير موجود مرفوض', () => L.issue(S, user, { itemId:
 throws('كمية كسرية لوحدة معدودة مرفوضة', () => L.issue(S, user, { itemId: a.id, warehouseId: 'w1', qty: 1.5 }));
 throws('تكرار إذن استلام مرفوض', () => L.receive(S, user, { itemId: a.id, warehouseId: 'w1', qty: 1, expiry: '2028-01-01', receiptNo: 'R1' }));
 throws('تاريخ صرف قديم جدًا مرفوض', () => L.issue(S, user, { itemId: a.id, warehouseId: 'w1', qty: 1, date: '2020-01-01' }));
-throws('جرد تالف أكبر من الفعلي مرفوض', () => L.createCount(S, user, 'w1', [{ itemId: a.id, actual: 2, damaged: 3 }]));
+throws('جرد تالف أكبر من الفعلي مرفوض', () => L.createCount(S, user, 'w1', [{ itemId: a.id, actual: 2, damaged: 3 }], 'أمين'));
 const expReq = L.requestAdjust(S, user, { kind: 'return', itemId: a.id, warehouseId: 'w1', qty: 1, expiry: '2021-01-01', party: 'عميل' });
 ok('مرتجع منتهي له تحذير', !!expReq.warning);
 throws('اعتماد مرتجع منتهي بلا تأكيد مرفوض', () => L.approveAdjust(S, admin, expReq.id, true));
@@ -83,21 +83,222 @@ ok('مرتجع منتهي معتمد بتأكيد دخل مجمدًا', L.balanc
 // تصحيح/إلغاء وUndo
 const outMv = L.issue(S, user, { itemId: a.id, warehouseId: 'w1', qty: 2, type: 'sale' });
 ok('صرف قبل الإلغاء', L.available(S, a.id, 'w1') === 15);
-const corr = L.cancelMovement(S, user, outMv.id, 'خطأ إدخال');
+const corr = L.cancelMovement(S, admin, outMv.id, 'خطأ إدخال');
 ok('إلغاء صرف أعاد الرصيد وارتبط بالأصلية', L.available(S, a.id, 'w1') === 17 && corr.originalId === outMv.id && outMv.cancelledBy === corr.id);
-throws('إلغاء مكرر مرفوض', () => L.cancelMovement(S, user, outMv.id));
+throws('إلغاء مكرر مرفوض', () => L.cancelMovement(S, admin, outMv.id));
 const out2 = L.issue(S, user, { itemId: a.id, warehouseId: 'w1', qty: 1, type: 'sale' });
-L.undoLast(S, user);
+L.undoLast(S, admin);
 ok('Undo لآخر عملية', L.available(S, a.id, 'w1') === 17 && !!out2.cancelledBy);
 throws('إلغاء وارد صُرف جزئيًا مرفوض', () => {
   const r = L.receive(S, user, { itemId: b.id, warehouseId: 'w1', qty: 2, type: 'supplier', receiptNo: 'RX1' });
   L.issue(S, user, { itemId: b.id, warehouseId: 'w1', qty: 2, type: 'sale' });
-  L.cancelMovement(S, user, r.movement.id);
+  L.cancelMovement(S, admin, r.movement.id);
 });
 // إعداد أولي
 const ob = { id: 'ob1', itemId: a.id, warehouseId: 'w1', qty: 1, production: null, expiry: '2099-12-31', unknownExpiry: true, receivedAt: '2026-01-01', source: 'opening', party: '' };
 S.batches.push(ob);
 L.setOpeningExpiry(S, admin, 'ob1', '2027-03-01', '2025-03-01');
 ok('ضبط صلاحية رصيد افتتاحي', ob.expiry === '2027-03-01' && ob.unknownExpiry === false);
+
+// ===== إصلاحات لجنة سوداروف الحرجة (بلا خادم) =====
+function mk() {
+  const st = L.createState(), ad = st.users[0], us = st.users[1];
+  const x = L.addItem(st, ad, { name: 'X', unit: 'جردل' });
+  const y = L.addItem(st, ad, { name: 'Y', unit: 'رول', hasExpiry: false });
+  return { st, ad, us, x, y };
+}
+const recv = (t, item, qty, receipt, expiry) => L.receive(t.st, t.us,
+  { itemId: item.id, warehouseId: 'w1', qty, type: 'supplier', receiptNo: receipt, expiry: expiry || '2028-01-01' });
+
+// 1) إلغاء مرتجع معتمد لا يضخم الرصيد، من أي طرف، وundo يزامن حالة الطلب
+{
+  const t = mk(); recv(t, t.x, 10, 'A1');
+  const req = L.requestAdjust(t.st, t.us, { kind: 'return', itemId: t.x.id, warehouseId: 'w1', qty: 3, expiry: '2028-01-01' });
+  L.approveAdjust(t.st, t.ad, req.id, true);
+  ok('مرتجع معتمد 13', L.balance(t.st, t.x.id, 'w1') === 13);
+  L.cancelMovement(t.st, t.ad, req.id);
+  ok('إلغاء طلب مرتجع معتمد أعاد 10 لا 16', L.balance(t.st, t.x.id, 'w1') === 10);
+  ok('حالة الطلب ملغاة والحركة المرتبطة ملغاة', req.status === 'cancelled' &&
+    t.st.movements.find(m => m.id === req.linkedMovementId).cancelledBy);
+  const req2 = L.requestAdjust(t.st, t.us, { kind: 'return', itemId: t.x.id, warehouseId: 'w1', qty: 2, expiry: '2028-01-01' });
+  L.approveAdjust(t.st, t.ad, req2.id, true);
+  const inMv = t.st.movements.find(m => m.id === req2.linkedMovementId);
+  L.cancelMovement(t.st, t.ad, inMv.id);
+  ok('إلغاء حركة دخول المرتجع أعاد 10 وزامن الطلب', L.balance(t.st, t.x.id, 'w1') === 10 && req2.status === 'cancelled');
+  const req3 = L.requestAdjust(t.st, t.us, { kind: 'return', itemId: t.x.id, warehouseId: 'w1', qty: 4, expiry: '2028-01-01' });
+  L.approveAdjust(t.st, t.ad, req3.id, true);
+  L.undoLast(t.st, t.ad);
+  ok('undo بعد اعتماد مرتجع: رصيد 10 وطلب ملغى', L.balance(t.st, t.x.id, 'w1') === 10 && req3.status === 'cancelled');
+}
+// 2) مركب: تجميع مكرر، تحقق مكون، منع سالب وإظهاره
+{
+  const t = mk(); recv(t, t.x, 10, 'B1'); recv(t, t.y, 10, 'B2');
+  const comp = L.addItem(t.st, t.ad, { name: 'C', unit: 'نظام', composite: true,
+    components: [{ itemId: t.x.id, qty: 2 }, { itemId: t.x.id, qty: 3 }, { itemId: t.y.id, qty: 1 }] });
+  ok('مكون مكرر جُمع (2+3=5)', comp.components.length === 2 && comp.components[0].qty === 5);
+  ok('رصيد مركب بالمجموع =2', L.balance(t.st, comp.id, 'w1') === 2);
+  throws('صرف مركب فوق المجموع مرفوض بلا سالب', () => L.issue(t.st, t.us, { itemId: comp.id, warehouseId: 'w1', qty: 3 }));
+  ok('لا دفعة سالبة بعد الرفض', t.st.batches.every(b => b.qty >= 0) && L.balance(t.st, t.x.id, 'w1') === 10);
+  L.issue(t.st, t.us, { itemId: comp.id, warehouseId: 'w1', qty: 2 });
+  ok('صرف مركب خصم المجموع مرة واحدة', L.balance(t.st, t.x.id, 'w1') === 0 && L.balance(t.st, t.y.id, 'w1') === 8);
+  throws('مكون غير موجود مرفوض', () => L.addItem(t.st, t.ad, { name: 'C2', composite: true, components: [{ itemId: 'nope', qty: 1 }] }));
+  throws('كمية مكون صفر/سالبة/Infinity مرفوضة', () => L.addItem(t.st, t.ad, { name: 'C3', composite: true, components: [{ itemId: t.x.id, qty: Infinity }] }));
+  throws('كمية مكون سالبة مرفوضة', () => L.addItem(t.st, t.ad, { name: 'C4', composite: true, components: [{ itemId: t.x.id, qty: -1 }] }));
+  t.st.batches.push({ id: 'neg1', itemId: t.y.id, warehouseId: 'w1', qty: -2, expiry: null, receivedAt: '2026-01-01', source: 'x', party: '' });
+  ok('دفعة سالبة ظاهرة في الرصيد والتنبيهات', L.balance(t.st, t.y.id, 'w1') === 6 && L.alerts(t.st).negative.length === 1);
+}
+// 3) صلاحيات logic + مرتجع معالج الاستلام باعتماد مدير
+{
+  const t = mk(); recv(t, t.x, 5, 'P1');
+  const mv = L.issue(t.st, t.us, { itemId: t.x.id, warehouseId: 'w1', qty: 1 });
+  throws('إلغاء لغير المدير مرفوض', () => L.cancelMovement(t.st, t.us, mv.id));
+  throws('تراجع لغير المدير مرفوض', () => L.undoLast(t.st, t.us));
+  throws('إضافة صنف لغير المدير مرفوضة', () => L.addItem(t.st, t.us, { name: 'Z' }));
+  throws('ضبط افتتاحي لغير المدير مرفوض', () => L.setOpeningExpiry(t.st, t.us, t.st.batches[0].id, '2028-01-01'));
+  throws('إعدادات لغير المدير مرفوضة', () => L.updateSettings(t.st, t.us, { alertDays: 5 }));
+  throws('استعادة لغير المدير مرفوضة', () => L.restoreState(t.st, t.us, L.createState()));
+  ok('استعادة للمدير مسموحة', !!L.restoreState(t.st, t.ad, L.createState()));
+  const r = L.receive(t.st, t.us, { itemId: t.x.id, warehouseId: 'w1', qty: 2, type: 'return', receiptNo: 'RET1', expiry: '2028-01-01' });
+  ok('مرتجع المعالج طلب معلق لا دخول فوري', r.pending === true && L.balance(t.st, t.x.id, 'w1') === 4);
+  L.approveAdjust(t.st, t.ad, r.request.id, true);
+  ok('مرتجع المعالج دخل بعد الاعتماد فقط', L.balance(t.st, t.x.id, 'w1') === 6);
+}
+// 4) جرد
+{
+  const t = mk(); recv(t, t.x, 20, 'C1');
+  throws('جرد بلا أمين مرفوض', () => L.createCount(t.st, t.us, 'w1', [{ itemId: t.x.id, actual: 20, damaged: 0 }], ''));
+  throws('جرد سطر مكرر مرفوض', () => L.createCount(t.st, t.us, 'w1',
+    [{ itemId: t.x.id, actual: 1 }, { itemId: t.x.id, actual: 2 }], 'أمين'));
+  throws('جرد فارغ مرفوض', () => L.createCount(t.st, t.us, 'w1', [{ itemId: t.x.id, actual: '' }], 'أمين'));
+  throws('جرد Infinity مرفوض', () => L.createCount(t.st, t.us, 'w1', [{ itemId: t.x.id, actual: Infinity }], 'أمين'));
+  throws('جرد كسر معدود مرفوض', () => L.createCount(t.st, t.us, 'w1', [{ itemId: t.x.id, actual: 1.5 }], 'أمين'));
+  const c = L.createCount(t.st, t.us, 'w1', [{ itemId: t.x.id, actual: 18, damaged: 1 },
+    { itemId: t.y.id, actual: 3, damaged: 0 }], 'حسن الأمين');
+  ok('أمين محفوظ مع الجرد وصنف صفري مشمول', c.keeper === 'حسن الأمين' && c.lines[1].system === 0);
+  throws('مسودة ثانية لنفس المخزن مرفوضة', () => L.createCount(t.st, t.us, 'w1', [{ itemId: t.x.id, actual: 1 }], 'أمين'));
+  L.issue(t.st, t.us, { itemId: t.x.id, warehouseId: 'w1', qty: 2 }); // الرصيد تغير 20->18
+  throws('اعتماد بعد تغير الرصيد يحذر', () => L.approveCount(t.st, t.ad, c.id));
+  L.approveCount(t.st, t.ad, c.id, null, { force: true });
+  ok('إعادة حساب: الرصيد = الصافي 17 والزيادة 3', L.balance(t.st, t.x.id, 'w1') === 17 && L.balance(t.st, t.y.id, 'w1') === 3);
+  const note = t.st.movements.filter(m => m.type === 'count_adjust' && m.itemId === t.x.id).pop().note;
+  ok('التالف منفصل والعجز وحده محمل', note.includes('التالف منفصل') && c.lines[0].charged === 0 && c.lines[0].damaged === 1);
+  const surplus = t.st.batches.find(b => b.source === 'count_surplus');
+  ok('زيادة جرد لا 2099 صامتة', surplus.expiry === null);
+  const t4 = mk();
+  const c4 = L.createCount(t4.st, t4.us, 'w1', [{ itemId: t4.x.id, actual: 2 }], 'أمين');
+  L.approveCount(t4.st, t4.ad, c4.id);
+  const surplus4 = t4.st.batches.find(b => b.source === 'count_surplus');
+  ok('زيادة صنف له صلاحية معلّمة غير معروفة', surplus4.unknownExpiry === true && surplus4.expiry === null &&
+    L.alerts(t4.st).unknownExpiry.length === 1);
+  // مسودتان قديمتان: اعتماد الثانية بعد الأولى ممنوع
+  const t2 = mk(); recv(t2, t2.x, 10, 'C9');
+  const d1 = L.createCount(t2.st, t2.us, 'w1', [{ itemId: t2.x.id, actual: 10 }], 'أمين');
+  const d2 = JSON.parse(JSON.stringify(d1)); d2.id = 'c_old2'; t2.st.counts.push(d2);
+  L.approveCount(t2.st, t2.ad, d1.id);
+  throws('اعتماد مسودة ثانية قديمة مرفوض', () => L.approveCount(t2.st, t2.ad, 'c_old2', null, { force: true }));
+  const t3 = mk(); recv(t3, t3.x, 10, 'C10');
+  const c3 = L.createCount(t3.st, t3.us, 'w1', [{ itemId: t3.x.id, actual: 8, damaged: 1 }], 'سالم');
+  L.approveCount(t3.st, t3.ad, c3.id);
+  ok('عجز مفقود 2 محمل والتالف 1 منفصل', c3.lines[0].charged === 2 &&
+    t3.st.movements.pop().note.includes('العجز المفقود (2) محمّل على أمين المخزن: سالم'));
+}
+// 5) validateState عميق
+{
+  const base = () => { const t = mk(); recv(t, t.x, 5, 'V1'); return t.st; };
+  throws('validate: دفعة سالبة', () => { const s = base(); s.batches[0].qty = -1; L.validateState(s); });
+  throws('validate: صنف null', () => { const s = base(); s.items.push(null); L.validateState(s); });
+  throws('validate: تاريخ فاسد 2026-02-30', () => { const s = base(); s.batches[0].expiry = '2026-02-30'; L.validateState(s); });
+  throws('validate: مستخدمون بلا مدير', () => { const s = base(); s.users.forEach(u => u.role = 'user'); L.validateState(s); });
+  throws('validate: حركة بتاريخ فاسد', () => { const s = base(); s.movements[0].date = 'x'; L.validateState(s); });
+  ok('validate: حالة سليمة تمر', L.validateState(base()) === true);
+}
+// 6) امتلاء تخزين: rollback ومنع التكرار عند إعادة المحاولة
+{
+  const t = mk();
+  throws('transact يرمي عند فشل الحفظ', () => L.transact(t.st,
+    () => recv(t, t.x, 5, 'S1'), () => false));
+  ok('rollback: لا دفعة ولا حركة بعد فشل الحفظ', L.balance(t.st, t.x.id, 'w1') === 0 && t.st.movements.length === 0);
+  L.transact(t.st, () => recv(t, t.x, 5, 'S1'), () => true);
+  ok('إعادة المحاولة مرة واحدة فقط (5 لا 10)', L.balance(t.st, t.x.id, 'w1') === 5);
+}
+// 7) تواريخ صلاحية
+{
+  const t = mk();
+  throws('استلام بتاريخ صلاحية فاسد مرفوض', () => recv(t, t.x, 1, 'D1', '2026-02-30'));
+  const r = recv(t, t.x, 2, 'D2', '2021-01-01');
+  ok('تحذير استلام منتهي', !!r.warning && !!r.movement.warning);
+  throws('مرتجع بلا صلاحية لصنف له صلاحية يرفض عند الطلب', () =>
+    L.requestAdjust(t.st, t.us, { kind: 'return', itemId: t.x.id, warehouseId: 'w1', qty: 1 }));
+  throws('مرتجع بتاريخ فاسد يرفض عند الطلب', () =>
+    L.requestAdjust(t.st, t.us, { kind: 'return', itemId: t.x.id, warehouseId: 'w1', qty: 1, expiry: '2028-13-01' }));
+}
+// 8) أذونات الاستلام وإيصال الصرف اليدوي
+{
+  const t = mk();
+  recv(t, t.x, 5, ' inv-7 '); recv(t, t.y, 5, 'INV-7');
+  ok('إذن واحد لعدة أصناف مسموح ومطبّع', L.balance(t.st, t.x.id, 'w1') === 5 && L.balance(t.st, t.y.id, 'w1') === 5 &&
+    t.st.movements[0].receipt === 'INV-7');
+  throws('تكرار نفس الصنف بنفس الإذن (حالة أحرف) مرفوض', () => recv(t, t.x, 1, 'inv-7'));
+  L.issue(t.st, t.us, { itemId: t.x.id, warehouseId: 'w1', qty: 1, receiptNo: ' out-1 ' });
+  throws('تكرار إيصال صرف يدوي مرفوض', () =>
+    L.issue(t.st, t.us, { itemId: t.y.id, warehouseId: 'w1', qty: 1, receiptNo: 'OUT-1' }));
+  ok('lastUndoable يسمي العملية', !!L.lastUndoable(t.st));
+}
+
+{ // مرتجع معتمد قديم بلا رابط
+  const t = mk(); recv(t, t.x, 10, 'L1');
+  const req = L.requestAdjust(t.st, t.us, { kind: 'return', itemId: t.x.id, warehouseId: 'w1', qty: 3, expiry: '2028-01-01' });
+  L.approveAdjust(t.st, t.ad, req.id, true);
+  delete req.linkedMovementId;
+  delete t.st.movements.find(m => m.type === 'in_return').requestId;
+  L.cancelMovement(t.st, t.ad, req.id);
+  ok('إلغاء مرتجع قديم بلا رابط لا يضخم', L.balance(t.st, t.x.id, 'w1') === 10 && req.status === 'cancelled');
+}
+// تقرير الصلاحية والانتهاء: خانات ونسب بعدد الدفعات وفلاتر وترتيب اصرف أولًا
+{
+  const t = mk();
+  const z = L.addItem(t.st, t.ad, { name: 'Z', unit: 'عبوة' });
+  const addBatch = (item, wh, qty, expiry, unknown) => t.st.batches.push({
+    id: L.uid('b'), itemId: item.id, warehouseId: wh, qty, production: null,
+    expiry: unknown ? '2099-12-31' : expiry, unknownExpiry: !!unknown,
+    receivedAt: '2026-01-01', source: 'test', party: '' });
+  addBatch(t.x, 'w1', 40, '2026-12-20');       // منتهية قبل 2026-12-26
+  addBatch(t.x, 'w1', 18, '2027-01-10');       // 15 يومًا
+  addBatch(z, 'w2', 25, '2027-02-20');         // 56 يومًا
+  addBatch(z, 'w1', 60, '2027-03-10');         // 74 يومًا
+  addBatch(t.x, 'w2', 9, '2027-08-01');        // أكثر من 90
+  addBatch(z, 'w1', 7, null, true);            // غير مسجلة
+  addBatch(t.y, 'w1', 100, '2027-01-01');      // بلا صلاحية: خارج التقرير
+  addBatch(t.x, 'w1', 0, '2027-01-01');        // صفرية: خارج التقرير
+  const rep = L.expiryReport(t.st, { onDate: '2026-12-26' });
+  ok('تقرير الصلاحية: 6 دفعات مؤهلة فقط', rep.total === 6 && rep.itemCount === 2);
+  ok('تقرير الصلاحية: خانة في كل فترة', ['expired', 'd30', 'd60', 'd90', 'over90', 'unknown']
+    .every(k => rep.buckets[k].count === 1));
+  ok('تقرير الصلاحية: النسبة بعدد الدفعات لا الكميات', rep.buckets.d30.percent === 16.7 &&
+    rep.known === 5 && rep.unknown === 1 && rep.dueSoon === 3);
+  ok('تقرير الصلاحية: المنتهية أولًا ثم الأقرب فالأقرب وغير المسجلة أخيرًا',
+    rep.rows.map(r => r.bucket).join(',') === 'expired,d30,d60,d90,over90,unknown');
+  ok('تقرير الصلاحية: ترتيب الصرف يبدأ بأقرب صالحة والمنتهية لا تُصرف',
+    rep.rows[0].canIssue === false && rep.rows[0].issueRank === null &&
+    rep.rows[1].issueRank === 1 && rep.rows[1].days === 15);
+  const w2 = L.expiryReport(t.st, { warehouseId: 'w2', period: 'd60', onDate: '2026-12-26' });
+  ok('تقرير الصلاحية: فلترا المخزن والفترة', w2.total === 2 && w2.rows.length === 1 &&
+    w2.rows[0].warehouse.id === 'w2' && w2.buckets.over90.count === 1);
+  throws('تقرير الصلاحية: مخزن غير موجود مرفوض', () => L.expiryReport(t.st, { warehouseId: 'wX' }));
+  throws('تقرير الصلاحية: فترة غير صحيحة مرفوضة', () => L.expiryReport(t.st, { period: 'soon' }));
+}
+
+// اختيارات طباعة PDF: فترات الماضي والمستقبل والمخصصة
+{
+  ok('فترة الطباعة: اليوم', JSON.stringify(L.dateRange('today', null, null, '2026-12-26')) ===
+    JSON.stringify({ period: 'today', from: '2026-12-26', to: '2026-12-26' }));
+  ok('فترة الطباعة: أسبوع ماضٍ للحركات', L.dateRange('week', null, null, '2026-12-26').from === '2026-12-20');
+  ok('فترة الطباعة: ربع مستقبل للصلاحية', L.dateRange('quarter', null, null, '2026-12-26', 'future').to === '2027-03-25');
+  ok('فترة الطباعة: مخصصة', L.dateRange('custom', '2026-01-01', '2026-03-31', '2026-12-26').to === '2026-03-31');
+  ok('فترة الطباعة: الكل بلا حدود', L.dateRange('all').from === null);
+  throws('فترة الطباعة: مخصصة مقلوبة مرفوضة', () => L.dateRange('custom', '2026-03-31', '2026-01-01'));
+  throws('فترة الطباعة: مخصصة ناقصة مرفوضة', () => L.dateRange('custom', '2026-01-01', ''));
+}
+
 console.log(`\nالمجموع بعد إصلاحات المراجعة: ${pass} pass, ${fail} fail`);
 process.exit(fail ? 1 : 0);

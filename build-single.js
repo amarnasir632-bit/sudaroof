@@ -1,8 +1,11 @@
-// يبني الملف الواحد المستقل من المصدر: CSS/JS/seed داخله بلا مراجع خارجية
+// يبني الملف الواحد المستقل من المصدر: CSS/JS/seed وخط Cairo داخله بلا مراجع خارجية
 const fs = require('fs'), path = require('path');
 const dir = __dirname;
 let html = fs.readFileSync(path.join(dir, 'index.html'), 'utf8');
 html = html.replace('<link rel="manifest" href="manifest.json">\n', '');
+// تضمين خط Cairo (fonts.css بصيغة data URI) داخل الملف الواحد ليعمل دون اتصال
+const fontsCss = fs.readFileSync(path.join(dir, 'fonts.css'), 'utf8');
+html = html.replace('<link rel="stylesheet" href="fonts.css">', '<style>\n' + fontsCss + '</style>');
 for (const f of ['logic.js', 'seed.js', 'app.js']) {
   const code = fs.readFileSync(path.join(dir, f), 'utf8');
   html = html.replace(`<script src="${f}"></script>`, '<script>\n' + code + '\n</script>');

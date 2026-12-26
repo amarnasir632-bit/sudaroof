@@ -12,8 +12,9 @@ colors:
   warning: "#B7791F"
   danger: "#C0392B"
 typography:
-  body: { fontFamily: "Tajawal, Cairo, system-ui", fontSize: 17px }
-  title: { fontFamily: "Tajawal, Cairo, system-ui", fontSize: 26px, fontWeight: 800 }
+  body: { fontFamily: "Cairo, system-ui", fontSize: 17px, fontWeight: 400 }
+  button: { fontFamily: "Cairo, system-ui", fontWeight: 700 }
+  title: { fontFamily: "Cairo, system-ui", fontSize: 26px, fontWeight: 800 }
 rounded: { card: 16px, button: 14px, chip: 999px }
 spacing: { unit: 8px, touch: 56px }
 components:
@@ -29,7 +30,10 @@ components:
 أزرق الشعار السماوي #1496C8 للفعل والعناوين (درجة أغمق #0E6E96 للنص)، أخضر الشعار #2E9E2E للنجاح والمتوفر،
 الأخضر للنجاح والمتوفر، الكهرماني للتحذير، الأحمر للخطر والنفاد فقط.
 ## Typography
-Tajawal/Cairo، جسم 17px، أرقام الرصيد كبيرة عريضة، لا نص أقل من 13px.
+خط **Cairo** وحده، اختاره عمار لأنه أقرب لهوية الشركة. مضمّن ذاتيًا في `fonts.css` بصيغة data URI (أصل woff2 محلي في `fonts/`)
+بثلاثة أوزان مختصرة للعربية والأرقام واللاتينية الأساسية (WOFF2): نص Regular 400،
+أزرار Bold 700، عناوين ExtraBold 800. يعمل دون اتصال وبنفس الشكل على كل الأجهزة،
+ويُدمج داخل الملف الواحد عند بنائه. جسم 17px، أرقام الرصيد كبيرة عريضة، لا نص أقل من 13px.
 ## Layout
 هاتف: تنقل سفلي 5 أزرار، بطاقات، لمس 56px+. كمبيوتر: قائمة جانبية وجداول.
 بحث كبير أعلى شاشة الرصيد، فئات وترتيب كشرائح قابلة للمس.
