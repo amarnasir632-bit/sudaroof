@@ -2799,8 +2799,15 @@ function restore(input, fromRecovery) {
 }
 
 load(); applyMode(); pickRole('admin'); refreshBioUI();
-if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!sessionStorage.getItem('sr_sw_reloaded')) {
+      sessionStorage.setItem('sr_sw_reloaded', '1'); location.reload();
+    }
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+    .then(r => r.update()).catch(() => {});
+}
 
 function savePins() {
   const pin = $('s_pin').value, pin2 = $('s_pin2').value;
