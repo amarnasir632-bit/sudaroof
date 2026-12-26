@@ -1,6 +1,6 @@
 // سوداروف PWA: شبكة أولًا حتى لا يبقى إصدار قديم، وكاش احتياطي دون اتصال.
 // عند كل نشر يرفع رقم الإصدار هنا؛ activate يحذف الكاشات القديمة كلها.
-const C = 'sudaroof-v5-20261226-2';
+const C = 'sudaroof-v6-20261226-3';
 const F = ['index.html', 'app.js', 'logic.js', 'seed.js', 'sync-core.js', 'sync.js',
   'manifest.json', 'fonts.css', 'logo.svg'];
 self.addEventListener('install', e => e.waitUntil(

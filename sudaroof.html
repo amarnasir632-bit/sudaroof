@@ -138,8 +138,13 @@ body.mode-phone .chips{flex-wrap:nowrap;overflow-x:auto;padding-bottom:6px}
 body.mode-phone .chip{flex:0 0 auto}
 body.mode-phone #login{margin:16px 12px!important}
 body.mode-phone .grid{grid-template-columns:1fr}
-.setupbar{position:sticky;bottom:12px;background:var(--surface);border:1.5px solid var(--brand2);border-radius:var(--radius);padding:12px 16px;box-shadow:0 6px 24px #0e6e9633;z-index:15}
+.setuphead{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.setuphead h2{margin:0}
+.setupexit{width:auto;min-height:56px;padding:12px 20px;font-size:17px}
+.setupspacer{height:150px}
+.setupbar{position:fixed;left:14px;right:14px;bottom:12px;background:var(--surface);border:1.5px solid var(--brand2);border-radius:var(--radius);padding:12px 16px;box-shadow:0 6px 24px #0e6e9633;z-index:19}
 .setupbar .btnrow{margin-top:8px}
+body.mode-desktop .setupbar{left:234px;right:14px}
 body.mode-phone .setupbar{bottom:calc(84px + env(safe-area-inset-bottom))}
 button:disabled{cursor:not-allowed}
 /* تقرير الصلاحية والانتهاء */
@@ -1800,19 +1805,42 @@ function updateSetupProgress() {
   const p = setupProgress();
   el.textContent = 'التقدم: ' + p.done + ' من ' + p.total + ' دفعة لها تاريخ صلاحية';
 }
+/** يجمع ما كُتب في الإعداد الأولي حتى لا يضيع عند الخروج أو التخطي. */
+function collectSetup() {
+  const entries = unknownOpening().map(b => {
+    const exp = $('su_exp_' + b.id), mn = $('su_min_' + b.itemId);
+    return { batchId: b.id, itemId: b.itemId, expiry: exp ? exp.value : '',
+      min: mn ? (mn.value === '' ? 0 : +mn.value) : null };
+  });
+  if (entries.some(e => e.min != null && (!isFinite(e.min) || e.min < 0))) {
+    msg('الحد الأدنى غير صحيح في أحد الأصناف. اكتب رقمًا صفرًا أو أكبر، ثم اخرج؛ ما كتبته ما زال ظاهرًا هنا.', false);
+    return null;
+  }
+  return () => {
+    for (const e of entries) {
+      if (e.expiry) L.setOpeningExpiry(S, user, e.batchId, e.expiry, null);
+      if (e.min != null) L.setItemMin(S, user, e.itemId, e.min);
+    }
+  };
+}
+/** مخرج واضح من الإعداد: يحفظ المكتوب ثم يرجع للرئيسية، والإكمال لاحقًا من التنبيه أو الإعدادات. */
 function skipSetup() {
-  if (act(() => L.updateSettings(S, user, { setupDone: true }), 'تم التخطي. يمكنك إكمال الإعداد لاحقًا من الإعدادات.')) go('dash');
+  const collect = collectSetup(); if (!collect) return;
+  if (act(() => { collect(); L.updateSettings(S, user, { setupDone: true }); },
+    'خرجت من الإعداد وحُفظ ما كتبته. يمكنك إكماله لاحقًا من تنبيه الرئيسية أو من الإعدادات.')) go('dash');
 }
 function vSetup() {
   if (!user || user.role !== 'admin') {
     $('view').innerHTML = '<h2>إعداد أولي</h2><div class="card"><p>الإعداد الأولي للمدير فقط. اطلب من المدير إكماله.</p></div>'; return;
   }
   const unknown = unknownOpening();
-  $('view').innerHTML = `<h2>إعداد أولي</h2>
+  $('view').innerHTML = `<div class="setuphead"><h2>إعداد أولي</h2>
+    <button class="btn alt setupexit" onclick="skipSetup()">✕ الخروج إلى الرئيسية</button></div>
     <div class="card"><p>هذه خطوة واحدة في البداية: الأرصدة الافتتاحية جاءت من ملف Excel دون تواريخ صلاحية.
     انظر إلى تاريخ الانتهاء على عبوة كل صنف واكتبه هنا، وحدّد الحد الأدنى الذي ننبّهك عنده قبل النفاد.
     كل بطاقة دفعة واحدة في مخزن واحد، فإذا كان للصنف دفعتان ستجده مرتين باسم مخزن كل منهما.
-    يمكنك ترك ما لا تعرفه الآن والعودة إليه لاحقًا من الإعدادات.</p>
+    يمكنك ترك ما لا تعرفه الآن والعودة إليه لاحقًا من الإعدادات.
+    <b>للخروج الآن اضغط «الخروج إلى الرئيسية» في الأعلى أو «تخطي الآن والخروج» في الأسفل، وسيُحفظ ما كتبته.</b></p>
     ${unknown.length ? unknown.map(b => {
       const i = S.items.find(x => x.id === b.itemId) || { name: b.itemId, unit: '', min: 0 };
       return `<div class="itemcard"><div class="top"><b>${esc(i.name)}</b>
@@ -1823,24 +1851,21 @@ function vSetup() {
         <input type="number" inputmode="numeric" min="0" id="su_min_${i.id}" value="${i.min || 0}"></div></div></div>`;
     }).join('') : '<p>لا توجد أرصدة افتتاحية بلا صلاحية. أحسنت.</p>'}
     </div>
+    <div class="setupspacer"></div>
     <div class="setupbar"><b id="setupProgress"></b>
-    <div class="btnrow"><button class="btn alt" onclick="skipSetup()">تخطي الآن</button>
-    <button class="btn" onclick="saveSetup()">حفظ الإعداد</button></div></div>`;
+    <div class="btnrow"><button class="btn alt" onclick="skipSetup()">تخطي الآن والخروج</button>
+    <button class="btn" onclick="saveSetup(true)">حفظ والخروج</button></div></div>`;
   updateSetupProgress();
 }
-function saveSetup() {
-  act(() => {
-    for (const b of unknownOpening()) {
-      const el = $('su_exp_' + b.id);
-      if (el && el.value) L.setOpeningExpiry(S, user, b.id, el.value, null);
-      const mn = $('su_min_' + b.itemId);
-      if (mn) L.setItemMin(S, user, b.itemId, mn.value === '' ? 0 : +mn.value);
-    }
-    if (!unknownOpening().length) L.updateSettings(S, user, { setupDone: true });
+function saveSetup(exitAfter) {
+  const collect = collectSetup(); if (!collect) return;
+  const ok = act(() => {
+    collect();
+    if (exitAfter || !unknownOpening().length) L.updateSettings(S, user, { setupDone: true });
   }, unknownOpening().length
-    ? 'تم الحفظ. ما زالت هناك أصناف بلا تاريخ صلاحية؛ أكملها متى عرفت التواريخ.'
+    ? 'تم الحفظ والخروج. ما زالت هناك دفعات بلا تاريخ صلاحية؛ أكملها من تنبيه الرئيسية متى عرفت التواريخ.'
     : 'تم الإعداد الأولي. شكرًا لك.');
-  if (S.settings.setupDone) go('dash'); else render();
+  if (ok && S.settings.setupDone) go('dash'); else if (ok) render();
 }
 
 /* ===== الرئيسية ===== */

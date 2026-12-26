@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>مخزن سوداروف</title>
 <link rel="manifest" href="manifest.json">
-<link rel="stylesheet" href="fonts.css?v=20261226-2">
+<link rel="stylesheet" href="fonts.css?v=20261226-3">
 <style>
 /* هوية سودارووف الهندسية من الشعار: أزرق سماوي #1496C8 وأخضر #2E9E2E (انظر DESIGN.md) */
 /* خط Cairo مضمّن ذاتيًا ومختصر للعربية والأرقام واللاتينية الأساسية: يعمل دون اتصال وبنفس الشكل على كل الأجهزة */
@@ -134,8 +134,13 @@ body.mode-phone .chips{flex-wrap:nowrap;overflow-x:auto;padding-bottom:6px}
 body.mode-phone .chip{flex:0 0 auto}
 body.mode-phone #login{margin:16px 12px!important}
 body.mode-phone .grid{grid-template-columns:1fr}
-.setupbar{position:sticky;bottom:12px;background:var(--surface);border:1.5px solid var(--brand2);border-radius:var(--radius);padding:12px 16px;box-shadow:0 6px 24px #0e6e9633;z-index:15}
+.setuphead{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.setuphead h2{margin:0}
+.setupexit{width:auto;min-height:56px;padding:12px 20px;font-size:17px}
+.setupspacer{height:150px}
+.setupbar{position:fixed;left:14px;right:14px;bottom:12px;background:var(--surface);border:1.5px solid var(--brand2);border-radius:var(--radius);padding:12px 16px;box-shadow:0 6px 24px #0e6e9633;z-index:19}
 .setupbar .btnrow{margin-top:8px}
+body.mode-desktop .setupbar{left:234px;right:14px}
 body.mode-phone .setupbar{bottom:calc(84px + env(safe-area-inset-bottom))}
 button:disabled{cursor:not-allowed}
 /* تقرير الصلاحية والانتهاء */
@@ -256,10 +261,10 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
 <main><div id="msg" class="msg"></div><div id="view"></div></main>
 </div>
 <div id="printDoc" aria-hidden="true"></div>
-<script src="logic.js?v=20261226-2"></script>
-<script src="seed.js?v=20261226-2"></script>
-<script src="sync-core.js?v=20261226-2"></script>
-<script src="sync.js?v=20261226-2"></script>
-<script src="app.js?v=20261226-2"></script>
+<script src="logic.js?v=20261226-3"></script>
+<script src="seed.js?v=20261226-3"></script>
+<script src="sync-core.js?v=20261226-3"></script>
+<script src="sync.js?v=20261226-3"></script>
+<script src="app.js?v=20261226-3"></script>
 </body>
 </html>
