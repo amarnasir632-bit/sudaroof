@@ -1,0 +1,14 @@
+# سوداروف — موارد Cloudflare منفصلة في حساب am2004arnasir@gmail.com
+# لا أسرار هنا؛ الأسرار توضع في إعدادات Cloudflare فقط.
+name = "sudaroof"
+compatibility_date = "2026-12-26"
+pages_build_output_dir = "."
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sudaroof"
+database_id = "e638e1f1-a0d3-4f37-a292-a72618b5719f"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "sudaroof"
