@@ -321,9 +321,9 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       const q = +c.qty;
       if (!isFinite(q) || !(q > 0))
         throw new Error('كمية المكوّن «' + it.name + '» غير صحيحة. اكتب رقمًا أكبر من صفر.');
-      map.set(c.itemId, (map.get(c.itemId) || 0) + q);
+      const prev = map.get(c.itemId); map.set(c.itemId, { qty: (prev ? prev.qty : 0) + q, part: c.part || (prev && prev.part) || null });
     }
-    return [...map].map(([itemId, qty]) => ({ itemId, qty }));
+    return [...map].map(([itemId, v]) => ({ itemId, qty: v.qty, ...(v.part ? { part: v.part } : {}) }));
   }
   function addItem(S, user, d) {
     assertAdmin(user, 'إضافة الأصناف');
@@ -333,9 +333,17 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       throw new Error('يوجد صنف بنفس الاسم من قبل. ابحث عنه في الرصيد بدل إضافته من جديد.');
     const min = d.min == null || d.min === '' ? 0 : +d.min;
     if (!isFinite(min) || min < 0) throw new Error('الحد الأدنى غير صحيح. اكتب رقمًا صفرًا أو أكبر.');
-    const item = { id: uid('i'), name: String(d.name).trim(), unit: d.unit || 'قطعة', category: d.category || '',
-      min, hasExpiry: d.hasExpiry !== false, composite: !!d.composite,
-      components: d.composite ? normalizeComponents(S, d.components) : [], active: true, createdAt: today() };
+    const isAB = d.kind === 'ab';
+    let components = (d.composite || isAB) ? normalizeComponents(S, d.components) : [];
+    if (isAB) {
+      if (components.length !== 2)
+        throw new Error('طين A/B يحتاج مادتين مختلفتين بالضبط: الطرف A والطرف B. اختر مادتين مختلفتين ثم حاول مرة أخرى.');
+      components = components.map((c, idx) => ({ ...c, part: idx === 0 ? 'A' : 'B' }));
+    }
+    const item = { id: uid('i'), name: String(d.name).trim(), unit: d.unit || (isAB ? 'مجموعة' : 'قطعة'),
+      category: d.category || (isAB ? 'طين A/B' : ''), kind: isAB ? 'ab' : (d.composite ? 'composite' : 'item'),
+      min, hasExpiry: d.hasExpiry !== false, composite: !!d.composite || isAB,
+      components, active: true, createdAt: today() };
     S.items.push(item); audit(S, user, 'إضافة صنف', item.name); return item;
   }
   function deactivateItem(S, user, itemId) {
@@ -437,6 +445,8 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       if (typeof i.unit !== 'string' || !i.unit) bad('صنف «' + i.name + '» بلا وحدة.');
       if (i.min != null && (!isFinite(+i.min) || +i.min < 0)) bad('الحد الأدنى للصنف «' + i.name + '» غير صحيح.');
       if (i.createdAt && !validDate(i.createdAt)) bad('تاريخ إنشاء الصنف «' + i.name + '» فاسد.');
+      if (i.kind === 'ab' && (!Array.isArray(i.components) || i.components.length !== 2))
+        bad('طين A/B «' + i.name + '» يجب أن يكون له طرفان بالضبط.');
       if (i.composite) {
         if (!Array.isArray(i.components) || !i.components.length) bad('الصنف المركب «' + i.name + '» بلا مكوّنات.');
         for (const c of i.components) {
@@ -532,6 +542,44 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     const ds = batchesOf(S, itemId, wh).filter(b => !b.unknownExpiry).map(b => b.expiry).filter(Boolean).sort();
     return ds[0] || null;
   }
+  /**
+   * حالة طين A/B في مخزن: مجموعات كاملة، والطرف المحدِّد، وفائض كل طرف.
+   * النسبة من components.qty لكل مجموعة، والوحدات قد تختلف (جردل/شوال/رول).
+   */
+  function abStatus(S, itemId, wh) {
+    const item = itemById(S, itemId);
+    if (!item || item.kind !== 'ab') throw new Error('هذا الصنف ليس طين A/B.');
+    requireWarehouse(S, wh);
+    const parts = aggregatedComponents(item).map((c, idx) => {
+      const comp = itemById(S, c.itemId);
+      const stock = available(S, c.itemId, wh);
+      const sets = Math.floor(stock / c.qty);
+      return { part: (item.components.find(x => x.itemId === c.itemId) || {}).part || (idx === 0 ? 'A' : 'B'),
+        itemId: c.itemId, name: comp ? comp.name : '?', unit: comp ? comp.unit : '',
+        ratio: c.qty, stock, sets, surplus: stock - sets * c.qty };
+    });
+    const completeSets = Math.min(...parts.map(x => x.sets));
+    for (const x of parts) x.surplus = x.stock - completeSets * x.ratio;
+    const limiting = parts.filter(x => x.sets === completeSets);
+    const imbalanced = parts.some(x => x.surplus > 0);
+    const warning = imbalanced
+      ? 'عدم توازن طين A/B: المجموعات الكاملة ' + completeSets + '، والطرف المحدِّد ' +
+        limiting.map(x => x.part + ' («' + x.name + '»)').join(' و') +
+        '. الفائض: ' + parts.filter(x => x.surplus > 0).map(x => x.part + ' ' + x.surplus + ' ' + x.unit).join('، ') +
+        '. أكمل الطرف الناقص قبل صرف مجموعات إضافية.'
+      : null;
+    return { item, warehouseId: wh, parts, completeSets, limiting, imbalanced, warning };
+  }
+  /** تقرير كل أنظمة طين A/B في مخزن أو الكل، للشاشة والطباعة. */
+  function abReport(S, warehouseId) {
+    const whs = !warehouseId || warehouseId === 'all' ? S.warehouses : S.warehouses.filter(w => w.id === warehouseId);
+    if (!whs.length) requireWarehouse(S, warehouseId);
+    const rows = [];
+    for (const item of S.items.filter(i => i.active && i.kind === 'ab'))
+      for (const w of whs) rows.push({ ...abStatus(S, item.id, w.id), warehouse: w });
+    return { rows, imbalanced: rows.filter(r => r.imbalanced).length,
+      completeSets: rows.reduce((s, r) => s + r.completeSets, 0) };
+  }
   function receiptTaken(S, wh, receipt, itemId, types) {
     const r = normalizeReceipt(receipt);
     return S.movements.some(m => types.some(t => m.type.startsWith(t)) && m.warehouseId === wh &&
@@ -563,13 +611,13 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       ? 'تنبيه: هذا الاستلام منتهي الصلاحية (' + d.expiry + '). سيدخل مجمدًا لا يُصرف؛ راجع المورد أو المدير قبل قبوله.' : null;
     const batch = { id: uid('b'), itemId: d.itemId, warehouseId: d.warehouseId, qty,
       production: d.production || null, expiry: item.hasExpiry ? d.expiry : null,
-      receivedAt: d.date || today(), source: d.type, party: d.party || '' };
+      receivedAt: d.date || today(), source: d.type || 'supplier', party: d.party || '' };
     S.batches.push(batch);
-    const mv = { id: uid('m'), date: batch.receivedAt, type: 'in_' + d.type, itemId: d.itemId,
+    const mv = { id: uid('m'), date: batch.receivedAt, type: 'in_' + (d.type || 'supplier'), itemId: d.itemId,
       warehouseId: d.warehouseId, qty, party: d.party || '', project: d.project || '',
       receipt: receiptNo, user: user.name, warning,
       batches: [{ batchId: batch.id, qty, expiry: batch.expiry }] };
-    S.movements.push(mv); audit(S, user, 'وارد ' + d.type, item.name + ' ×' + qty);
+    S.movements.push(mv); audit(S, user, 'وارد ' + (d.type || 'supplier'), item.name + ' ×' + qty);
     return { batch, movement: mv, warning };
   }
   function fefoPlan(S, itemId, wh, qty) {
@@ -610,6 +658,12 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
         throw new Error('رقم إيصال الصرف اليدوي «' + receipt + '» مستخدم من قبل في هذا المخزن. اكتب الرقم الصحيح من الإيصال.');
     }
     let plans = [];
+    if (item.kind === 'ab' && qty > abStatus(S, item.id, d.warehouseId).completeSets) {
+      const st = abStatus(S, item.id, d.warehouseId);
+      throw new Error('لا توجد مجموعات طين A/B كاملة كافية: المتاح ' + st.completeSets +
+        ' مجموعة، والطرف المحدِّد ' + st.limiting.map(x => x.part + ' («' + x.name + '» ' + x.stock + ' ' + x.unit + ')').join(' و') +
+        '. أكمل الطرف الناقص أو قلّل الكمية؛ لا يسمح النظام برصيد سالب.');
+    }
     if (item.composite) {
       const comps = normalizeComponents(S, item.components); // تجميع المكرر قبل FEFO
       for (const c of comps)
@@ -876,7 +930,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     return b;
   }
   function alerts(S) {
-    const out = { low: [], expiring: [], expired: [], negative: [], unknownExpiry: [] };
+    const out = { low: [], expiring: [], expired: [], negative: [], unknownExpiry: [], abImbalanced: [] };
     const limit = new Date(Date.now() + S.settings.alertDays * 864e5).toISOString().slice(0, 10);
     for (const item of S.items.filter(i => i.active && !i.composite))
       for (const w of S.warehouses) {
@@ -892,6 +946,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
         else if (b.expiry <= limit) out.expiring.push(row);
       }
     }
+    for (const r of abReport(S).rows) if (r.imbalanced) out.abImbalanced.push(r);
     return out;
   }
   /**
@@ -1017,7 +1072,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     deactivateItem, setItemMin, updateSettings, assertAdmin, transact, normalizeReceipt, validDate,
     receive, issue, transfer, requestAdjust, approveAdjust, createCount, approveCount, cancelCount,
     cancelMovement, undoLast, lastUndoable, setOpeningExpiry,
-    balance, available, nearestExpiry, alerts, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid };
+    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.Sudaroof = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1026,6 +1081,124 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
 <script>
 // أصناف حقيقية من ملف المخزن الرئيسي (أرصدة بداية Excel)
 window.SEED_ITEMS=[{"name": "2C", "opening": 2}, {"name": "2k", "opening": 221}, {"name": "ADESILEX PG2 TG", "opening": 0}, {"name": "ADFIBER", "opening": 0}, {"name": "FIBER MESH", "opening": 1125}, {"name": "60 gsm", "opening": 900}, {"name": "120 gsm", "opening": 0}, {"name": "300 gsm", "opening": 0}, {"name": "500 gsm", "opening": 870}, {"name": "IDROSTOP 10", "opening": 0}, {"name": "IZOFIX 8000", "opening": 0}, {"name": "IZOFLEX 7000", "opening": 124}, {"name": "IZOFLEX 8000 puket", "opening": 0}, {"name": "IZOLATIX - COATING", "opening": 29}, {"name": "IZOMAKS CLASSIC", "opening": 831}, {"name": "IZOSELF", "opening": 9}, {"name": "KERACOLOR F-F 113", "opening": 88}, {"name": "KERACOLOR F-F 131", "opening": 150}, {"name": "KERAFLEX", "opening": 17}, {"name": "KOSTER FLEX FABRIC", "opening": 0}, {"name": "KOSTER IN 2", "opening": 0}, {"name": "KOSTER JOINT TAPE 20", "opening": 0}, {"name": "KOSTER JOINT TAPE 30", "opening": 0}, {"name": "KOSTER KB-FLEX 200/310mm", "opening": 0}, {"name": "KOTER NB ELASTIC GREY", "opening": 40}, {"name": "KOSTER TAPE", "opening": 10}, {"name": "MAPEFILL GP-ME", "opening": 380}, {"name": "MAPEFIX EP DISPENSER", "opening": 0}, {"name": "MAPEFLOOR FC200 7035", "opening": 1}, {"name": "MAPEFLOOR FC200 7040", "opening": 5}, {"name": "MAPEFLOOR FC200 9003", "opening": 17}, {"name": "MAPEGROUT ME05", "opening": 0}, {"name": "MAPEGROUT T60", "opening": 249}, {"name": "MAPELASTIC SMART", "opening": 0}, {"name": "MAPESET GREY", "opening": 225}, {"name": "MIXTEX 5Kg", "opening": 0}, {"name": "MIXTEX 15Kg", "opening": 0}, {"name": "Mix urethane sky blue", "opening": 5}, {"name": "Mix urethane white", "opening": 5}, {"name": "MIXBOND PVA", "opening": 0}, {"name": "MIXBUILD NF3100 1KG", "opening": 126}, {"name": "MIXBUILD NF3100 5KG", "opening": 30}, {"name": "MIXCOAT SF WHITE 5KG", "opening": 0}, {"name": "MIXCOAT SF WHITE", "opening": 0}, {"name": "MIXFLIX PU", "opening": 0}, {"name": "MIXFOAM", "opening": 0}, {"name": "MIXGUARD AC 7kg", "opening": 0}, {"name": "MIXGUARD AC", "opening": 899}, {"name": "MIXGUARD CW", "opening": 0}, {"name": "MIXGUARD RBE", "opening": 88}, {"name": "MIXGUARD WB35", "opening": 52}, {"name": "MIXPLUG (5KG)", "opening": 0}, {"name": "MIXPRIME AC 100", "opening": 44}, {"name": "MIXPRIME EP", "opening": 5}, {"name": "MIXSCREED SL", "opening": 10}, {"name": "MIXSEAL MASTIC", "opening": 15}, {"name": "MIXSTOP P", "opening": 16}, {"name": "KOSTER KB-FLEX 200/580mm", "opening": 0}, {"name": "PLANICRETE SP", "opening": 23}, {"name": "PLANISEAL 88", "opening": 213}, {"name": "PRIMER SN", "opening": 0}, {"name": "KOSTER SUPER PACKER", "opening": 0}, {"name": "KERACOLOR F-F 100", "opening": 130}, {"name": "MAPEFIX EP 385", "opening": 54}, {"name": "FX-E400", "opening": 0}, {"name": "KERASET GREY", "opening": 68}, {"name": "Mapeband 170", "opening": 0}, {"name": "MAPEFLEX AC4 GREY", "opening": 24}, {"name": "Mapesell AC 100", "opening": 0}, {"name": "Mapesell AC 113", "opening": 0}, {"name": "Mapesell AC 131", "opening": 0}, {"name": "MIXCEI R 15", "opening": 0}, {"name": "MIXBOND SBR", "opening": 0}, {"name": "ultaracolor plus 100", "opening": 0}, {"name": "ultaracolor plus 113", "opening": 0}, {"name": "ultaraplan", "opening": 0}, {"name": "RENDEROC 20F", "opening": 26}, {"name": "BRUSH BOND200", "opening": 6}, {"name": "CONBEXTRA GPE", "opening": 0}, {"name": "NITOCOTE CM 110", "opening": 11}, {"name": "NITOPROOF A 30", "opening": 66}, {"name": "NITOBOND SBR 50", "opening": 74}, {"name": "Flexseal8000", "opening": 764}, {"name": "Flexseal8000(Pail)", "opening": 383}, {"name": "Preium Coat", "opening": 1521}, {"name": "SI Bond SBR", "opening": 436}, {"name": "60 gsm2", "opening": 76}, {"name": "Ryston 170", "opening": 495}, {"name": "Ryston grout 50", "opening": 595}, {"name": "Ryston grout repair", "opening": 297}, {"name": "Ryston zinc rich", "opening": 100}, {"name": "Keracolor FF-132", "opening": 0}, {"name": "Kerabond Plus", "opening": 0}, {"name": "Mapefix EP50 crt585", "opening": 0}, {"name": "Mapefix EP100 crt585", "opening": 0}, {"name": "Mapi Gun 585 2k", "opening": 0}, {"name": "Idrocrets DM jerycan", "opening": 0}, {"name": "Si Epoxy Primer 15kg", "opening": 0}, {"name": "Si Epoxy Gray 15kg 510", "opening": 0}, {"name": "Si Epoxy Blue 15kg 410", "opening": 0}, {"name": "Cetoplast 15kg", "opening": 0}, {"name": "Cerotekt 15kg", "opening": 0}, {"name": "Addicure E2 Flex grey", "opening": 0}, {"name": "Addicure E2 grey", "opening": 0}, {"name": "Addicure M plus white 25kg", "opening": 0}, {"name": "Cetorox grout coarse 25kg", "opening": 0}, {"name": "Addicure M grey 25kg", "opening": 0}, {"name": "Cetox Fix 4kg", "opening": 0}, {"name": "Kemapoxy 131 4kg", "opening": 0}, {"name": "Kemapoxy 165 1kg", "opening": 0}, {"name": "Kemapoxy 165 6kg", "opening": 0}, {"name": "Kemcrack 1kg", "opening": 0}];
+
+</script>
+<script>
+// سوداروف — قلب المزامنة (مشترك: متصفح/EXE وCloudflare Worker وNode للاختبار)
+// قاعدة صارمة: لا تُطبق حركة صرف تجعل رصيد الخادم سالبًا؛ تُرجع تعارضًا للمدير.
+(function (root) {
+  'use strict';
+  /** يبني قائمة انتظار من حركات لم تُزامن بعد. */
+  function pendingMovements(state, syncedIds) {
+    const done = new Set(syncedIds || []);
+    // بذر الافتتاحي: دفعات Excel ليست حركات، تُرسل أول مرة كوارد افتتاحي حتمي المعرف
+    const opening = (state.batches || []).filter(b => b.source === 'opening').map(b => {
+      let qty = b.qty;
+      for (const m of state.movements || [])
+        for (const part of m.batches || [])
+          if (part.batchId === b.id && (m.type.startsWith('out_') || m.type === 'transfer')) qty += part.qty;
+      return { id: 'opening_' + b.itemId + '_' + b.warehouseId, type: 'in_opening',
+        itemId: b.itemId, warehouseId: b.warehouseId, qty, date: b.receivedAt,
+        batches: [{ itemId: b.itemId, qty }] };
+    }).filter(m => m.qty > 0);
+    return [...opening, ...(state.movements || [])]
+      .filter(m => !done.has(m.id) && m.status !== 'pending' && m.status !== 'rejected');
+  }
+  /**
+   * يقرر تطبيق حركات واردة على أرصدة خادم {itemId@warehouseId: qty}.
+   * @returns {{applied:Array, conflicts:Array, balances:object}} بلا تعديل المدخلات
+   */
+  function planSync(serverBalances, movements, knownIds) {
+    const balances = { ...(serverBalances || {}) };
+    const known = new Set(knownIds || []);
+    const applied = [], conflicts = [];
+    const key = (itemId, wh) => itemId + '@' + wh;
+    for (const m of movements || []) {
+      if (known.has(m.id)) { applied.push({ id: m.id, duplicate: true }); continue; }
+      const parts = (m.batches && m.batches.length)
+        ? m.batches.map(p => ({ itemId: p.itemId || m.itemId, qty: +p.qty }))
+        : [{ itemId: m.itemId, qty: +m.qty }];
+      if (m.type && m.type.startsWith('out_')) {
+        const need = {};
+        for (const p of parts) need[key(p.itemId, m.warehouseId)] = (need[key(p.itemId, m.warehouseId)] || 0) + p.qty;
+        const short = Object.entries(need).filter(([k, q]) => (balances[k] || 0) < q);
+        if (short.length) {
+          conflicts.push({ id: m.id, reason: 'رصيد الخادم لا يكفي؛ تطبيق الصرف سيجعل الرصيد سالبًا. يحتاج قرار المدير ومطابقة المخزن.',
+            short: short.map(([k, q]) => ({ key: k, need: q, available: balances[k] || 0 })) });
+          continue;
+        }
+        for (const [k, q] of Object.entries(need)) balances[k] = (balances[k] || 0) - q;
+      } else if (m.type && m.type.startsWith('in_')) {
+        for (const p of parts) balances[key(p.itemId, m.warehouseId)] = (balances[key(p.itemId, m.warehouseId)] || 0) + p.qty;
+      } else if (m.type === 'count_adjust') {
+        const k = key(m.itemId, m.warehouseId), next = (balances[k] || 0) + (+m.qty || 0);
+        if (next < 0) { conflicts.push({ id: m.id, reason: 'تسوية الجرد ستجعل رصيد الخادم سالبًا؛ تحتاج مطابقة المدير.' }); continue; }
+        balances[k] = next;
+      } else if (m.type === 'req_damaged' && (m.status === 'approved' || m.approvedBy)) {
+        const k = key(m.itemId, m.warehouseId);
+        if ((balances[k] || 0) < m.qty) { conflicts.push({ id: m.id, reason: 'رصيد الخادم لا يكفي لخصم التالف المعتمد.' }); continue; }
+        balances[k] -= m.qty;
+      } else if (m.type === 'correction') {
+        conflicts.push({ id: m.id, reason: 'حركة تصحيح تحتاج مراجعة المدير على الخادم قبل تطبيق أثرها.' }); continue;
+      } else if (m.type === 'transfer') {
+        const short = parts.filter(p => (balances[key(p.itemId, m.warehouseId)] || 0) < p.qty);
+        if (short.length) { conflicts.push({ id: m.id, reason: 'رصيد مخزن المصدر على الخادم لا يكفي للتحويل.' }); continue; }
+        for (const p of parts) {
+          balances[key(p.itemId, m.warehouseId)] -= p.qty;
+          balances[key(p.itemId, m.toWarehouseId)] = (balances[key(p.itemId, m.toWarehouseId)] || 0) + p.qty;
+        }
+      }
+      known.add(m.id); applied.push({ id: m.id });
+    }
+    return { applied, conflicts, balances };
+  }
+  const api = { pendingMovements, planSync };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.SudaroofSync = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+// سوداروف — مزامنة العميل: queue محلية، رفع عند عودة النت، معطلة افتراضيًا
+// لا تُفعّل قبل تأكيد الشركة البيانات وضبط SYNC_TOKEN على Cloudflare.
+(function () {
+  'use strict';
+  const KEY = 'sudaroof_sync_v1';
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
+  const save = v => localStorage.setItem(KEY, JSON.stringify(v));
+  function status(state) {
+    const s = load();
+    const pending = window.SudaroofSync.pendingMovements(state, s.syncedIds || []);
+    return { enabled: !!s.enabled, pending: pending.length, conflicts: s.conflicts || [],
+      lastSync: s.lastSync || null, online: navigator.onLine };
+  }
+  async function syncNow(state) {
+    const s = load();
+    if (!s.enabled) throw new Error('المزامنة غير مفعلة بعد. تُفعّل بعد تأكيد الشركة البيانات وضبط رمز المزامنة.');
+    if (!navigator.onLine) throw new Error('لا يوجد اتصال بالإنترنت الآن. الحركات محفوظة محليًا وستُرفع عند عودة الاتصال.');
+    const pending = window.SudaroofSync.pendingMovements(state, s.syncedIds || []);
+    if (!pending.length) return { applied: [], conflicts: s.conflicts || [] };
+    const res = await fetch((s.endpoint || 'https://sudaroof.pages.dev/api/sync'), { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + (s.token || '') },
+      body: JSON.stringify({ deviceId: s.deviceId || (s.deviceId = 'dev_' + Math.random().toString(36).slice(2)), movements: pending }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'فشلت المزامنة. الحركات ما زالت محفوظة محليًا؛ حاول مرة أخرى عند استقرار الاتصال.');
+    s.syncedIds = [...new Set([...(s.syncedIds || []), ...(data.applied || [])])];
+    s.conflicts = data.conflicts || []; s.lastSync = new Date().toISOString(); save(s);
+    return data;
+  }
+  function setEnabled(enabled, token, endpoint) {
+    const s = load(); s.enabled = !!enabled;
+    if (token != null) s.token = token;
+    if (endpoint != null) s.endpoint = endpoint;
+    save(s); return status({ movements: [] });
+  }
+  window.SudaroofClientSync = { status, syncNow, setEnabled };
+  window.addEventListener('online', () => {
+    const s = load();
+    if (s.enabled && window.__sudaroofState) syncNow(window.__sudaroofState).catch(() => {});
+  });
+})();
 
 </script>
 <script>
@@ -1487,6 +1660,12 @@ function itemDetail(id) {
     <div class="acts" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px">
       <button class="act-out" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:800;border:0${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? ';opacity:.45' : ''}" ${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? 'disabled title="نافد — لا يمكن صرفه"' : `onclick="startWizard('out','${id}')"`}>صرف</button>
       <button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${id}')">استلام</button></div></div>
+    ${item.kind === 'ab' ? `<div class="card"><h3>حالة الطرفين والمجموعات الكاملة</h3>
+      ${S.warehouses.map(w => { const st = L.abStatus(S, id, w.id); return `<div class="itemcard"><div class="top"><b>${esc(w.name)}</b>
+        <span class="badge ${st.imbalanced ? 'b-amber' : 'b-green'}">${st.completeSets} مجموعة كاملة${st.imbalanced ? ' · عدم توازن' : ''}</span></div>
+        <div class="muted">${st.parts.map(x => 'الطرف ' + x.part + ': ' + esc(x.name) + ' — ' + x.stock + ' ' + esc(x.unit) + ' (النسبة ' + x.ratio + ' لكل مجموعة، فائض ' + x.surplus + ')').join('<br>')}</div>
+        ${st.warning ? '<p class="muted">' + esc(st.warning) + '</p>' : ''}</div>`; }).join('')}
+      <p class="muted">استلم كل طرف على حدة، واصرف المجموعات الكاملة معًا. الصرف يخصم الطرفين الأقرب انتهاءً أولًا.</p></div>` : ''}
     <div class="card"><h3>الكميات المتوفرة وتواريخ صلاحيتها</h3>
     ${item.composite ? '<p class="muted">يُصرف المركّب من مكوّناته، الأقرب انتهاءً أولًا.</p>' :
       batches.length ? batches.map(b => `<div class="itemcard"><div class="top"><b>${b.qty} ${esc(item.unit)}</b>
@@ -1783,6 +1962,15 @@ function vItems() {
     <div><label>له صلاحية؟</label><select id="i_exp"><option value="1">نعم</option><option value="0">لا</option></select></div></div>
     <div style="height:12px"></div>
     <button class="btn" onclick="act(()=>L.addItem(S,user,{name:$('i_name').value,unit:$('i_unit').value,category:$('i_cat').value,min:+$('i_min').value,hasExpiry:$('i_exp').value==='1'}),'تمت إضافة الصنف.')">إضافة الصنف</button></div>
+    <div class="card"><h3>طين A/B (مادتان مختلفتان تُصرفان معًا)</h3>
+    <p class="muted">مثال: الطرف A جردل والطرف B شوال أو رول. الرصيد بعدد المجموعات الكاملة، والصرف يخصم الطرفين بنسبة كل مجموعة والأقرب انتهاءً أولًا.</p>
+    <label>اسم الطين</label><input id="ab_name" placeholder="مثال: طين عزل A/B">
+    <div class="grid"><div><label>الطرف A</label><select id="ab_a">${S.items.filter(i=>i.active&&!i.composite).map(i=>`<option value="${i.id}">${esc(i.name)} (${esc(i.unit)})</option>`).join('')}</select></div>
+    <div><label>كمية A في المجموعة</label><input id="ab_aq" type="number" value="1" min="0" step="any"></div>
+    <div><label>الطرف B</label><select id="ab_b">${S.items.filter(i=>i.active&&!i.composite).map(i=>`<option value="${i.id}">${esc(i.name)} (${esc(i.unit)})</option>`).join('')}</select></div>
+    <div><label>كمية B في المجموعة</label><input id="ab_bq" type="number" value="1" min="0" step="any"></div></div>
+    <div style="height:12px"></div>
+    <button class="btn" onclick="doAB()">إضافة طين A/B</button></div>
     <div class="card"><h3>نظام مركب (عدة مواد معًا)</h3>
     <label>اسم النظام</label><input id="c_name">
     <label>المكوّنات — سطر لكل مكوّن: الاسم:الكمية</label>
@@ -1793,7 +1981,13 @@ function vItems() {
     ${S.items.filter(i => i.active).map(i => `<div class="itemcard"><div class="top">
       <button class="name" onclick="itemDetail('${i.id}')">${esc(i.name)}</button>
       ${user.role === 'admin' ? `<button class="chip" onclick="askConfirm('تعطيل الصنف؟','سيختفي «${esc(i.name)}» من الصرف والاستلام، ويبقى تاريخه وحركاته في السجل.','نعم، عطّل الصنف',()=>act(()=>L.deactivateItem(S,user,'${i.id}'),'تم تعطيل الصنف.'))">تعطيل</button>` : ''}</div>
-      <div class="muted">${esc(i.category || '—')} · ${esc(i.unit)} · ${i.hasExpiry ? 'له صلاحية' : 'بلا صلاحية'}${i.composite ? ' · مركّب: ' + i.components.map(c => esc(itemName(c.itemId)) + '×' + c.qty).join('، ') : ''}</div></div>`).join('')}</div>`;
+      <div class="muted">${esc(i.category || '—')} · ${esc(i.unit)} · ${i.hasExpiry ? 'له صلاحية' : 'بلا صلاحية'}${i.kind === 'ab' ? ' · طين A/B: ' + i.components.map(c => c.part + ' ' + esc(itemName(c.itemId)) + '×' + c.qty).join(' + ') : i.composite ? ' · مركّب: ' + i.components.map(c => esc(itemName(c.itemId)) + '×' + c.qty).join('، ') : ''}</div></div>`).join('')}</div>`;
+}
+function doAB() {
+  act(() => L.addItem(S, user, { name: $('ab_name').value, kind: 'ab',
+    components: [{ itemId: $('ab_a').value, qty: +$('ab_aq').value },
+                 { itemId: $('ab_b').value, qty: +$('ab_bq').value }] }),
+    'تمت إضافة طين A/B. استلم كل طرف على حدة، واصرف المجموعات الكاملة معًا.');
 }
 function doComposite() {
   act(() => {
@@ -1892,7 +2086,7 @@ function expiryReportHtml() {
 
 /* ===== اختيارات الطباعة قبل توليد PDF ===== */
 const PRINT_KINDS = { balance: 'تقرير الرصيد', movements: 'تقرير الحركات',
-  expiry: 'تقرير الصلاحيات والانتهاء', count: 'تقرير الجرد' };
+  expiry: 'تقرير الصلاحيات والانتهاء', count: 'تقرير الجرد', ab: 'تقرير طين A/B' };
 const PRINT_PERIODS = [['today', 'اليوم'], ['week', 'أسبوع'], ['month', 'شهر'],
   ['quarter', 'ربع سنة'], ['custom', 'فترة مخصصة من–إلى'], ['all', 'كل الفترة']];
 let printSetup = { open: false, kind: 'expiry', warehouseId: 'all', period: 'quarter', from: '', to: '' };
@@ -1945,12 +2139,26 @@ function printRangeLabel(range) {
   return range.from ? label + ' (' + range.from + ' إلى ' + range.to + ')' : label;
 }
 
+/** قسم طين A/B داخل التقارير: مجموعات كاملة وعدم توازن الطرفين. */
+function abReportHtml() {
+  const rep = L.abReport(S);
+  if (!rep.rows.length) return `<div class="card"><h3>طين A/B</h3>
+    <p class="muted">لا يوجد طين A/B معرف بعد. أضفه من شاشة الأصناف: الطرف A والطرف B ونسبة كل مجموعة.</p></div>`;
+  return `<div class="card"><h3>طين A/B — المجموعات الكاملة وعدم التوازن</h3>
+    <p class="muted">${rep.completeSets} مجموعة كاملة في كل المخازن · ${rep.imbalanced} حالة عدم توازن تحتاج إكمال الطرف الناقص.</p>
+    ${rep.rows.map(r => `<div class="itemcard"><div class="top"><b>${esc(r.item.name)}</b>
+      <span class="badge ${r.imbalanced ? 'b-amber' : 'b-green'}">${r.completeSets} مجموعة كاملة</span></div>
+      <div class="muted">${esc(r.warehouse.name)} · ${r.parts.map(x => x.part + ': ' + esc(x.name) + ' ' + x.stock + ' ' + esc(x.unit) + ' (فائض ' + x.surplus + ')').join(' · ')}</div>
+      ${r.warning ? '<p class="muted">' + esc(r.warning) + '</p>' : ''}</div>`).join('')}
+    <button class="btn alt" onclick="openPrintOptions('ab')">طباعة طين A/B / حفظ PDF</button></div>`;
+}
 /** تقارير صلاحية ورصيد وحركات وجرد وتصدير وطباعة باختيارات. */
 function vReports() {
   const rows = L.searchSort(S, '', 'name', 'asc', 'all');
   $('view').innerHTML = `<h2>التقارير</h2>
     ${printSetupHtml()}
     ${expiryReportHtml()}
+    ${abReportHtml()}
     <div class="card"><h3>الرصيد الحالي</h3>
     <div class="btnrow"><button class="btn alt" onclick="exportBalance()">تنزيل ملف Excel</button>
     <button class="btn alt" onclick="openPrintOptions('balance')">طباعة / حفظ PDF</button></div>
@@ -2070,6 +2278,19 @@ function printReport(kind, opts) {
         <td>${esc([m.party, m.project].filter(Boolean).join(' · '))}</td>
         <td class="num">${esc(m.receipt || '')}</td><td>${esc(m.user || '')}</td></tr>`).join('')
         || '<tr><td colspan="8">لا توجد حركات في الاختيارات المحددة.</td></tr>'}</tbody></table>`;
+  } else if (kind === 'ab') {
+    const rep = L.abReport(S, warehouseId);
+    body = `<h2 class="p-title">${title} — المجموعات الكاملة وعدم التوازن</h2>
+      <p class="p-sub">${esc(warehouseLabel)} · ${esc(printRangeLabel(range))} · الرصيد الحالي وقت الطباعة</p>
+      <div class="p-sum"><div><b>${rep.completeSets}</b><span>مجموعة كاملة</span></div>
+      <div class="warn"><b>${rep.imbalanced}</b><span>حالة عدم توازن</span></div></div>
+      <table><thead><tr><th>الطين</th><th>المخزن</th><th>الطرف A</th><th>الطرف B</th>
+      <th class="num">مجموعات كاملة</th><th>الملاحظة</th></tr></thead><tbody>
+      ${rep.rows.map(r => `<tr><td><bdi><b>${esc(r.item.name)}</b></bdi></td><td>${esc(r.warehouse.name)}</td>
+        ${r.parts.map(x => `<td><bdi>${esc(x.name)}</bdi><br>${x.stock} ${esc(x.unit)} · نسبة ${x.ratio} · فائض ${x.surplus}</td>`).join('')}
+        <td class="num"><b>${r.completeSets}</b></td><td>${r.warning ? esc(r.warning) : 'متوازن'}</td></tr>`).join('')
+        || '<tr><td colspan="6">لا يوجد طين A/B معرف.</td></tr>'}</tbody></table>
+      <p class="p-note">المجموعة الكاملة تحتاج الطرفين معًا بالنسبة المسجلة؛ الفائض من طرف واحد لا يُصرف وحده كمجموعة.</p>`;
   } else if (kind === 'count') {
     const counts = S.counts.filter(c => inRange(c.date) &&
       (warehouseId === 'all' || c.warehouseId === warehouseId)).slice().reverse();
@@ -2189,6 +2410,16 @@ function vSettings() {
     <p class="muted">يختار التطبيق واجهة الهاتف أو الكمبيوتر تلقائيًا حسب جهازك، ويمكنك التبديل يدويًا هنا.</p>
     <button class="btn alt" id="modeBtn" onclick="toggleMode();render()"></button>
     ${unknownOpening().length && user.role === 'admin' ? `<div style="height:10px"></div><button class="btn alt" onclick="go('setup')">إكمال الإعداد الأولي (صلاحية الأرصدة الافتتاحية)</button>` : ''}</div>
+    <div class="card"><h3>المزامنة عند عودة الإنترنت</h3>
+    ${(() => { const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
+      return st ? `<p class="muted">الحالة: ${st.enabled ? 'مفعلة' : 'غير مفعلة بعد — تُفعّل بعد تأكيد الشركة البيانات'} ·
+      الاتصال: ${st.online ? 'متصل' : 'غير متصل، العمل المحلي مستمر'} · حركات بانتظار الرفع: ${st.pending}
+      ${st.lastSync ? ' · آخر مزامنة: ' + esc(st.lastSync.slice(0,16).replace('T',' ')) : ''}
+      ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>` : ''; })()}
+    ${user.role === 'admin' ? `<label>رمز المزامنة (من إعدادات Cloudflare، لا يُشارك)</label>
+    <input id="sync_token" type="password" autocomplete="off">
+    <div class="btnrow"><button class="btn alt" onclick="SudaroofClientSync.setEnabled(true,$('sync_token').value);render()">تفعيل المزامنة</button>
+    <button class="btn" onclick="doSync()">مزامنة الآن</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
     <div class="card"><h3>نسخة احتياطية</h3>
     <p class="muted">نزّل نسخة من البيانات واحفظها في مكان آمن.</p>
     <button class="btn alt" onclick="download('نسخة-سوداروف.json',JSON.stringify(S),'application/json')">تنزيل نسخة</button>
@@ -2239,6 +2470,15 @@ function restore(input, fromRecovery) {
 load(); applyMode(); pickRole('admin'); refreshBioUI();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(() => {});
+
+async function doSync() {
+  try { const r = await SudaroofClientSync.syncNow(S);
+    msg('تمت المزامنة: رُفعت ' + (r.applied || []).length + ' حركة' +
+      ((r.conflicts || []).length ? '، و' + r.conflicts.length + ' تعارض يحتاج قرار المدير.' : '.'), true);
+  } catch (e) { msg(friendly(e), false); }
+  render();
+}
+window.__sudaroofState = S;
 
 </script>
 </body>

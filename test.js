@@ -300,5 +300,46 @@ const recv = (t, item, qty, receipt, expiry) => L.receive(t.st, t.us,
   throws('فترة الطباعة: مخصصة ناقصة مرفوضة', () => L.dateRange('custom', '2026-01-01', ''));
 }
 
-console.log(`\nالمجموع بعد إصلاحات المراجعة: ${pass} pass, ${fail} fail`);
+
+// ===== طين A/B + مزامنة =====
+{
+  const S2 = L.createState(), ad = S2.users[0], us = S2.users[1];
+  const ja = L.addItem(S2, ad, { name: 'طين أ جردل', unit: 'جردل' });
+  const sh = L.addItem(S2, ad, { name: 'طين ب شوال', unit: 'شوال', hasExpiry: false });
+  const ro = L.addItem(S2, ad, { name: 'طين ب رول', unit: 'رول', hasExpiry: false });
+  throws('طين A/B بطرف واحد مرفوض', () => L.addItem(S2, ad, { name: 'ناقص', kind: 'ab', components: [{ itemId: ja.id, qty: 1 }] }));
+  throws('طين A/B بنفس المادة مرفوض', () => L.addItem(S2, ad, { name: 'مكرر', kind: 'ab', components: [{ itemId: ja.id, qty: 1 }, { itemId: ja.id, qty: 1 }] }));
+  const ab = L.addItem(S2, ad, { name: 'طين عزل A/B', kind: 'ab', components: [{ itemId: ja.id, qty: 1 }, { itemId: sh.id, qty: 2 }] });
+  ok('طين A/B وحدة مجموعة وطرفان A/B', ab.unit === 'مجموعة' && ab.components[0].part === 'A' && ab.components[1].part === 'B');
+  L.receive(S2, us, { itemId: ja.id, warehouseId: 'w1', qty: 10, expiry: '2027-01-01', receiptNo: 'AB1' });
+  L.receive(S2, us, { itemId: ja.id, warehouseId: 'w1', qty: 5, expiry: '2028-01-01', receiptNo: 'AB2' });
+  L.receive(S2, us, { itemId: sh.id, warehouseId: 'w1', qty: 12, receiptNo: 'AB3' });
+  const st = L.abStatus(S2, ab.id, 'w1');
+  ok('مجموعات كاملة = min(15, 12/2)=6', st.completeSets === 6 && L.balance(S2, ab.id, 'w1') === 6);
+  ok('عدم توازن وفائض A=9 والمحدد B', st.imbalanced && st.parts[0].surplus === 9 && st.limiting[0].part === 'B' && !!st.warning);
+  ok('تنبيه عدم توازن في alerts', L.alerts(S2).abImbalanced.length === 1);
+  throws('صرف مجموعات أكثر من الكاملة مرفوض بلا سالب', () => L.issue(S2, us, { itemId: ab.id, warehouseId: 'w1', qty: 7 }));
+  const mvAB = L.issue(S2, us, { itemId: ab.id, warehouseId: 'w1', qty: 3 });
+  ok('صرف A/B خصم الطرفين FEFO', L.balance(S2, ja.id, 'w1') === 12 && L.balance(S2, sh.id, 'w1') === 6 &&
+    mvAB.batches.some(p => p.itemId === ja.id && p.expiry === '2027-01-01'));
+  const ab2 = L.addItem(S2, ad, { name: 'طين رول A/B', kind: 'ab', components: [{ itemId: ja.id, qty: 2 }, { itemId: ro.id, qty: 1 }] });
+  L.receive(S2, us, { itemId: ro.id, warehouseId: 'w1', qty: 4, receiptNo: 'AB4' });
+  ok('جردل+رول بنسبة 2:1 مجموعات=4', L.abStatus(S2, ab2.id, 'w1').completeSets === 4);
+  ok('abReport يجمع الأنظمة', L.abReport(S2).rows.length === 4);
+  ok('validateState يقبل A/B', L.validateState(JSON.parse(JSON.stringify(S2))) === true);
+
+  const Sync = require('./sync-core.js');
+  const pend = Sync.pendingMovements(S2, []);
+  ok('queue مزامنة فيها الحركات', pend.length >= S2.movements.length);
+  const plan1 = Sync.planSync({}, pend, []);
+  ok('مزامنة أولى تطبق الكل بلا تعارض', plan1.conflicts.length === 0 && plan1.applied.length === pend.length);
+  const plan2 = Sync.planSync(plan1.balances, pend, pend.map(m => m.id));
+  ok('إعادة مزامنة idempotent بلا تكرار', plan2.applied.every(a => a.duplicate));
+  const evil = [{ id: 'm_evil', type: 'out_sale', itemId: ja.id, warehouseId: 'w1', qty: 999,
+    batches: [{ itemId: ja.id, qty: 999 }] }];
+  const plan3 = Sync.planSync(plan1.balances, evil, []);
+  ok('صرف متزامن فوق رصيد الخادم تعارض لا سالب', plan3.conflicts.length === 1 &&
+    Object.values(plan3.balances).every(v => v >= 0));
+}
+console.log('\nالمجموع النهائي: ' + pass + ' pass, ' + fail + ' fail');
 process.exit(fail ? 1 : 0);

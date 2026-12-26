@@ -72,9 +72,9 @@
       const q = +c.qty;
       if (!isFinite(q) || !(q > 0))
         throw new Error('كمية المكوّن «' + it.name + '» غير صحيحة. اكتب رقمًا أكبر من صفر.');
-      map.set(c.itemId, (map.get(c.itemId) || 0) + q);
+      const prev = map.get(c.itemId); map.set(c.itemId, { qty: (prev ? prev.qty : 0) + q, part: c.part || (prev && prev.part) || null });
     }
-    return [...map].map(([itemId, qty]) => ({ itemId, qty }));
+    return [...map].map(([itemId, v]) => ({ itemId, qty: v.qty, ...(v.part ? { part: v.part } : {}) }));
   }
   function addItem(S, user, d) {
     assertAdmin(user, 'إضافة الأصناف');
@@ -84,9 +84,17 @@
       throw new Error('يوجد صنف بنفس الاسم من قبل. ابحث عنه في الرصيد بدل إضافته من جديد.');
     const min = d.min == null || d.min === '' ? 0 : +d.min;
     if (!isFinite(min) || min < 0) throw new Error('الحد الأدنى غير صحيح. اكتب رقمًا صفرًا أو أكبر.');
-    const item = { id: uid('i'), name: String(d.name).trim(), unit: d.unit || 'قطعة', category: d.category || '',
-      min, hasExpiry: d.hasExpiry !== false, composite: !!d.composite,
-      components: d.composite ? normalizeComponents(S, d.components) : [], active: true, createdAt: today() };
+    const isAB = d.kind === 'ab';
+    let components = (d.composite || isAB) ? normalizeComponents(S, d.components) : [];
+    if (isAB) {
+      if (components.length !== 2)
+        throw new Error('طين A/B يحتاج مادتين مختلفتين بالضبط: الطرف A والطرف B. اختر مادتين مختلفتين ثم حاول مرة أخرى.');
+      components = components.map((c, idx) => ({ ...c, part: idx === 0 ? 'A' : 'B' }));
+    }
+    const item = { id: uid('i'), name: String(d.name).trim(), unit: d.unit || (isAB ? 'مجموعة' : 'قطعة'),
+      category: d.category || (isAB ? 'طين A/B' : ''), kind: isAB ? 'ab' : (d.composite ? 'composite' : 'item'),
+      min, hasExpiry: d.hasExpiry !== false, composite: !!d.composite || isAB,
+      components, active: true, createdAt: today() };
     S.items.push(item); audit(S, user, 'إضافة صنف', item.name); return item;
   }
   function deactivateItem(S, user, itemId) {
@@ -188,6 +196,8 @@
       if (typeof i.unit !== 'string' || !i.unit) bad('صنف «' + i.name + '» بلا وحدة.');
       if (i.min != null && (!isFinite(+i.min) || +i.min < 0)) bad('الحد الأدنى للصنف «' + i.name + '» غير صحيح.');
       if (i.createdAt && !validDate(i.createdAt)) bad('تاريخ إنشاء الصنف «' + i.name + '» فاسد.');
+      if (i.kind === 'ab' && (!Array.isArray(i.components) || i.components.length !== 2))
+        bad('طين A/B «' + i.name + '» يجب أن يكون له طرفان بالضبط.');
       if (i.composite) {
         if (!Array.isArray(i.components) || !i.components.length) bad('الصنف المركب «' + i.name + '» بلا مكوّنات.');
         for (const c of i.components) {
@@ -283,6 +293,44 @@
     const ds = batchesOf(S, itemId, wh).filter(b => !b.unknownExpiry).map(b => b.expiry).filter(Boolean).sort();
     return ds[0] || null;
   }
+  /**
+   * حالة طين A/B في مخزن: مجموعات كاملة، والطرف المحدِّد، وفائض كل طرف.
+   * النسبة من components.qty لكل مجموعة، والوحدات قد تختلف (جردل/شوال/رول).
+   */
+  function abStatus(S, itemId, wh) {
+    const item = itemById(S, itemId);
+    if (!item || item.kind !== 'ab') throw new Error('هذا الصنف ليس طين A/B.');
+    requireWarehouse(S, wh);
+    const parts = aggregatedComponents(item).map((c, idx) => {
+      const comp = itemById(S, c.itemId);
+      const stock = available(S, c.itemId, wh);
+      const sets = Math.floor(stock / c.qty);
+      return { part: (item.components.find(x => x.itemId === c.itemId) || {}).part || (idx === 0 ? 'A' : 'B'),
+        itemId: c.itemId, name: comp ? comp.name : '?', unit: comp ? comp.unit : '',
+        ratio: c.qty, stock, sets, surplus: stock - sets * c.qty };
+    });
+    const completeSets = Math.min(...parts.map(x => x.sets));
+    for (const x of parts) x.surplus = x.stock - completeSets * x.ratio;
+    const limiting = parts.filter(x => x.sets === completeSets);
+    const imbalanced = parts.some(x => x.surplus > 0);
+    const warning = imbalanced
+      ? 'عدم توازن طين A/B: المجموعات الكاملة ' + completeSets + '، والطرف المحدِّد ' +
+        limiting.map(x => x.part + ' («' + x.name + '»)').join(' و') +
+        '. الفائض: ' + parts.filter(x => x.surplus > 0).map(x => x.part + ' ' + x.surplus + ' ' + x.unit).join('، ') +
+        '. أكمل الطرف الناقص قبل صرف مجموعات إضافية.'
+      : null;
+    return { item, warehouseId: wh, parts, completeSets, limiting, imbalanced, warning };
+  }
+  /** تقرير كل أنظمة طين A/B في مخزن أو الكل، للشاشة والطباعة. */
+  function abReport(S, warehouseId) {
+    const whs = !warehouseId || warehouseId === 'all' ? S.warehouses : S.warehouses.filter(w => w.id === warehouseId);
+    if (!whs.length) requireWarehouse(S, warehouseId);
+    const rows = [];
+    for (const item of S.items.filter(i => i.active && i.kind === 'ab'))
+      for (const w of whs) rows.push({ ...abStatus(S, item.id, w.id), warehouse: w });
+    return { rows, imbalanced: rows.filter(r => r.imbalanced).length,
+      completeSets: rows.reduce((s, r) => s + r.completeSets, 0) };
+  }
   function receiptTaken(S, wh, receipt, itemId, types) {
     const r = normalizeReceipt(receipt);
     return S.movements.some(m => types.some(t => m.type.startsWith(t)) && m.warehouseId === wh &&
@@ -314,13 +362,13 @@
       ? 'تنبيه: هذا الاستلام منتهي الصلاحية (' + d.expiry + '). سيدخل مجمدًا لا يُصرف؛ راجع المورد أو المدير قبل قبوله.' : null;
     const batch = { id: uid('b'), itemId: d.itemId, warehouseId: d.warehouseId, qty,
       production: d.production || null, expiry: item.hasExpiry ? d.expiry : null,
-      receivedAt: d.date || today(), source: d.type, party: d.party || '' };
+      receivedAt: d.date || today(), source: d.type || 'supplier', party: d.party || '' };
     S.batches.push(batch);
-    const mv = { id: uid('m'), date: batch.receivedAt, type: 'in_' + d.type, itemId: d.itemId,
+    const mv = { id: uid('m'), date: batch.receivedAt, type: 'in_' + (d.type || 'supplier'), itemId: d.itemId,
       warehouseId: d.warehouseId, qty, party: d.party || '', project: d.project || '',
       receipt: receiptNo, user: user.name, warning,
       batches: [{ batchId: batch.id, qty, expiry: batch.expiry }] };
-    S.movements.push(mv); audit(S, user, 'وارد ' + d.type, item.name + ' ×' + qty);
+    S.movements.push(mv); audit(S, user, 'وارد ' + (d.type || 'supplier'), item.name + ' ×' + qty);
     return { batch, movement: mv, warning };
   }
   function fefoPlan(S, itemId, wh, qty) {
@@ -361,6 +409,12 @@
         throw new Error('رقم إيصال الصرف اليدوي «' + receipt + '» مستخدم من قبل في هذا المخزن. اكتب الرقم الصحيح من الإيصال.');
     }
     let plans = [];
+    if (item.kind === 'ab' && qty > abStatus(S, item.id, d.warehouseId).completeSets) {
+      const st = abStatus(S, item.id, d.warehouseId);
+      throw new Error('لا توجد مجموعات طين A/B كاملة كافية: المتاح ' + st.completeSets +
+        ' مجموعة، والطرف المحدِّد ' + st.limiting.map(x => x.part + ' («' + x.name + '» ' + x.stock + ' ' + x.unit + ')').join(' و') +
+        '. أكمل الطرف الناقص أو قلّل الكمية؛ لا يسمح النظام برصيد سالب.');
+    }
     if (item.composite) {
       const comps = normalizeComponents(S, item.components); // تجميع المكرر قبل FEFO
       for (const c of comps)
@@ -627,7 +681,7 @@
     return b;
   }
   function alerts(S) {
-    const out = { low: [], expiring: [], expired: [], negative: [], unknownExpiry: [] };
+    const out = { low: [], expiring: [], expired: [], negative: [], unknownExpiry: [], abImbalanced: [] };
     const limit = new Date(Date.now() + S.settings.alertDays * 864e5).toISOString().slice(0, 10);
     for (const item of S.items.filter(i => i.active && !i.composite))
       for (const w of S.warehouses) {
@@ -643,6 +697,7 @@
         else if (b.expiry <= limit) out.expiring.push(row);
       }
     }
+    for (const r of abReport(S).rows) if (r.imbalanced) out.abImbalanced.push(r);
     return out;
   }
   /**
@@ -768,7 +823,7 @@
     deactivateItem, setItemMin, updateSettings, assertAdmin, transact, normalizeReceipt, validDate,
     receive, issue, transfer, requestAdjust, approveAdjust, createCount, approveCount, cancelCount,
     cancelMovement, undoLast, lastUndoable, setOpeningExpiry,
-    balance, available, nearestExpiry, alerts, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid };
+    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.Sudaroof = api;
 })(typeof window !== 'undefined' ? window : globalThis);

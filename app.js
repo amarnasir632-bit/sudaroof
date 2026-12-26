@@ -456,6 +456,12 @@ function itemDetail(id) {
     <div class="acts" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px">
       <button class="act-out" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:800;border:0${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? ';opacity:.45' : ''}" ${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? 'disabled title="نافد — لا يمكن صرفه"' : `onclick="startWizard('out','${id}')"`}>صرف</button>
       <button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${id}')">استلام</button></div></div>
+    ${item.kind === 'ab' ? `<div class="card"><h3>حالة الطرفين والمجموعات الكاملة</h3>
+      ${S.warehouses.map(w => { const st = L.abStatus(S, id, w.id); return `<div class="itemcard"><div class="top"><b>${esc(w.name)}</b>
+        <span class="badge ${st.imbalanced ? 'b-amber' : 'b-green'}">${st.completeSets} مجموعة كاملة${st.imbalanced ? ' · عدم توازن' : ''}</span></div>
+        <div class="muted">${st.parts.map(x => 'الطرف ' + x.part + ': ' + esc(x.name) + ' — ' + x.stock + ' ' + esc(x.unit) + ' (النسبة ' + x.ratio + ' لكل مجموعة، فائض ' + x.surplus + ')').join('<br>')}</div>
+        ${st.warning ? '<p class="muted">' + esc(st.warning) + '</p>' : ''}</div>`; }).join('')}
+      <p class="muted">استلم كل طرف على حدة، واصرف المجموعات الكاملة معًا. الصرف يخصم الطرفين الأقرب انتهاءً أولًا.</p></div>` : ''}
     <div class="card"><h3>الكميات المتوفرة وتواريخ صلاحيتها</h3>
     ${item.composite ? '<p class="muted">يُصرف المركّب من مكوّناته، الأقرب انتهاءً أولًا.</p>' :
       batches.length ? batches.map(b => `<div class="itemcard"><div class="top"><b>${b.qty} ${esc(item.unit)}</b>
@@ -752,6 +758,15 @@ function vItems() {
     <div><label>له صلاحية؟</label><select id="i_exp"><option value="1">نعم</option><option value="0">لا</option></select></div></div>
     <div style="height:12px"></div>
     <button class="btn" onclick="act(()=>L.addItem(S,user,{name:$('i_name').value,unit:$('i_unit').value,category:$('i_cat').value,min:+$('i_min').value,hasExpiry:$('i_exp').value==='1'}),'تمت إضافة الصنف.')">إضافة الصنف</button></div>
+    <div class="card"><h3>طين A/B (مادتان مختلفتان تُصرفان معًا)</h3>
+    <p class="muted">مثال: الطرف A جردل والطرف B شوال أو رول. الرصيد بعدد المجموعات الكاملة، والصرف يخصم الطرفين بنسبة كل مجموعة والأقرب انتهاءً أولًا.</p>
+    <label>اسم الطين</label><input id="ab_name" placeholder="مثال: طين عزل A/B">
+    <div class="grid"><div><label>الطرف A</label><select id="ab_a">${S.items.filter(i=>i.active&&!i.composite).map(i=>`<option value="${i.id}">${esc(i.name)} (${esc(i.unit)})</option>`).join('')}</select></div>
+    <div><label>كمية A في المجموعة</label><input id="ab_aq" type="number" value="1" min="0" step="any"></div>
+    <div><label>الطرف B</label><select id="ab_b">${S.items.filter(i=>i.active&&!i.composite).map(i=>`<option value="${i.id}">${esc(i.name)} (${esc(i.unit)})</option>`).join('')}</select></div>
+    <div><label>كمية B في المجموعة</label><input id="ab_bq" type="number" value="1" min="0" step="any"></div></div>
+    <div style="height:12px"></div>
+    <button class="btn" onclick="doAB()">إضافة طين A/B</button></div>
     <div class="card"><h3>نظام مركب (عدة مواد معًا)</h3>
     <label>اسم النظام</label><input id="c_name">
     <label>المكوّنات — سطر لكل مكوّن: الاسم:الكمية</label>
@@ -762,7 +777,13 @@ function vItems() {
     ${S.items.filter(i => i.active).map(i => `<div class="itemcard"><div class="top">
       <button class="name" onclick="itemDetail('${i.id}')">${esc(i.name)}</button>
       ${user.role === 'admin' ? `<button class="chip" onclick="askConfirm('تعطيل الصنف؟','سيختفي «${esc(i.name)}» من الصرف والاستلام، ويبقى تاريخه وحركاته في السجل.','نعم، عطّل الصنف',()=>act(()=>L.deactivateItem(S,user,'${i.id}'),'تم تعطيل الصنف.'))">تعطيل</button>` : ''}</div>
-      <div class="muted">${esc(i.category || '—')} · ${esc(i.unit)} · ${i.hasExpiry ? 'له صلاحية' : 'بلا صلاحية'}${i.composite ? ' · مركّب: ' + i.components.map(c => esc(itemName(c.itemId)) + '×' + c.qty).join('، ') : ''}</div></div>`).join('')}</div>`;
+      <div class="muted">${esc(i.category || '—')} · ${esc(i.unit)} · ${i.hasExpiry ? 'له صلاحية' : 'بلا صلاحية'}${i.kind === 'ab' ? ' · طين A/B: ' + i.components.map(c => c.part + ' ' + esc(itemName(c.itemId)) + '×' + c.qty).join(' + ') : i.composite ? ' · مركّب: ' + i.components.map(c => esc(itemName(c.itemId)) + '×' + c.qty).join('، ') : ''}</div></div>`).join('')}</div>`;
+}
+function doAB() {
+  act(() => L.addItem(S, user, { name: $('ab_name').value, kind: 'ab',
+    components: [{ itemId: $('ab_a').value, qty: +$('ab_aq').value },
+                 { itemId: $('ab_b').value, qty: +$('ab_bq').value }] }),
+    'تمت إضافة طين A/B. استلم كل طرف على حدة، واصرف المجموعات الكاملة معًا.');
 }
 function doComposite() {
   act(() => {
@@ -861,7 +882,7 @@ function expiryReportHtml() {
 
 /* ===== اختيارات الطباعة قبل توليد PDF ===== */
 const PRINT_KINDS = { balance: 'تقرير الرصيد', movements: 'تقرير الحركات',
-  expiry: 'تقرير الصلاحيات والانتهاء', count: 'تقرير الجرد' };
+  expiry: 'تقرير الصلاحيات والانتهاء', count: 'تقرير الجرد', ab: 'تقرير طين A/B' };
 const PRINT_PERIODS = [['today', 'اليوم'], ['week', 'أسبوع'], ['month', 'شهر'],
   ['quarter', 'ربع سنة'], ['custom', 'فترة مخصصة من–إلى'], ['all', 'كل الفترة']];
 let printSetup = { open: false, kind: 'expiry', warehouseId: 'all', period: 'quarter', from: '', to: '' };
@@ -914,12 +935,26 @@ function printRangeLabel(range) {
   return range.from ? label + ' (' + range.from + ' إلى ' + range.to + ')' : label;
 }
 
+/** قسم طين A/B داخل التقارير: مجموعات كاملة وعدم توازن الطرفين. */
+function abReportHtml() {
+  const rep = L.abReport(S);
+  if (!rep.rows.length) return `<div class="card"><h3>طين A/B</h3>
+    <p class="muted">لا يوجد طين A/B معرف بعد. أضفه من شاشة الأصناف: الطرف A والطرف B ونسبة كل مجموعة.</p></div>`;
+  return `<div class="card"><h3>طين A/B — المجموعات الكاملة وعدم التوازن</h3>
+    <p class="muted">${rep.completeSets} مجموعة كاملة في كل المخازن · ${rep.imbalanced} حالة عدم توازن تحتاج إكمال الطرف الناقص.</p>
+    ${rep.rows.map(r => `<div class="itemcard"><div class="top"><b>${esc(r.item.name)}</b>
+      <span class="badge ${r.imbalanced ? 'b-amber' : 'b-green'}">${r.completeSets} مجموعة كاملة</span></div>
+      <div class="muted">${esc(r.warehouse.name)} · ${r.parts.map(x => x.part + ': ' + esc(x.name) + ' ' + x.stock + ' ' + esc(x.unit) + ' (فائض ' + x.surplus + ')').join(' · ')}</div>
+      ${r.warning ? '<p class="muted">' + esc(r.warning) + '</p>' : ''}</div>`).join('')}
+    <button class="btn alt" onclick="openPrintOptions('ab')">طباعة طين A/B / حفظ PDF</button></div>`;
+}
 /** تقارير صلاحية ورصيد وحركات وجرد وتصدير وطباعة باختيارات. */
 function vReports() {
   const rows = L.searchSort(S, '', 'name', 'asc', 'all');
   $('view').innerHTML = `<h2>التقارير</h2>
     ${printSetupHtml()}
     ${expiryReportHtml()}
+    ${abReportHtml()}
     <div class="card"><h3>الرصيد الحالي</h3>
     <div class="btnrow"><button class="btn alt" onclick="exportBalance()">تنزيل ملف Excel</button>
     <button class="btn alt" onclick="openPrintOptions('balance')">طباعة / حفظ PDF</button></div>
@@ -1039,6 +1074,19 @@ function printReport(kind, opts) {
         <td>${esc([m.party, m.project].filter(Boolean).join(' · '))}</td>
         <td class="num">${esc(m.receipt || '')}</td><td>${esc(m.user || '')}</td></tr>`).join('')
         || '<tr><td colspan="8">لا توجد حركات في الاختيارات المحددة.</td></tr>'}</tbody></table>`;
+  } else if (kind === 'ab') {
+    const rep = L.abReport(S, warehouseId);
+    body = `<h2 class="p-title">${title} — المجموعات الكاملة وعدم التوازن</h2>
+      <p class="p-sub">${esc(warehouseLabel)} · ${esc(printRangeLabel(range))} · الرصيد الحالي وقت الطباعة</p>
+      <div class="p-sum"><div><b>${rep.completeSets}</b><span>مجموعة كاملة</span></div>
+      <div class="warn"><b>${rep.imbalanced}</b><span>حالة عدم توازن</span></div></div>
+      <table><thead><tr><th>الطين</th><th>المخزن</th><th>الطرف A</th><th>الطرف B</th>
+      <th class="num">مجموعات كاملة</th><th>الملاحظة</th></tr></thead><tbody>
+      ${rep.rows.map(r => `<tr><td><bdi><b>${esc(r.item.name)}</b></bdi></td><td>${esc(r.warehouse.name)}</td>
+        ${r.parts.map(x => `<td><bdi>${esc(x.name)}</bdi><br>${x.stock} ${esc(x.unit)} · نسبة ${x.ratio} · فائض ${x.surplus}</td>`).join('')}
+        <td class="num"><b>${r.completeSets}</b></td><td>${r.warning ? esc(r.warning) : 'متوازن'}</td></tr>`).join('')
+        || '<tr><td colspan="6">لا يوجد طين A/B معرف.</td></tr>'}</tbody></table>
+      <p class="p-note">المجموعة الكاملة تحتاج الطرفين معًا بالنسبة المسجلة؛ الفائض من طرف واحد لا يُصرف وحده كمجموعة.</p>`;
   } else if (kind === 'count') {
     const counts = S.counts.filter(c => inRange(c.date) &&
       (warehouseId === 'all' || c.warehouseId === warehouseId)).slice().reverse();
@@ -1158,6 +1206,16 @@ function vSettings() {
     <p class="muted">يختار التطبيق واجهة الهاتف أو الكمبيوتر تلقائيًا حسب جهازك، ويمكنك التبديل يدويًا هنا.</p>
     <button class="btn alt" id="modeBtn" onclick="toggleMode();render()"></button>
     ${unknownOpening().length && user.role === 'admin' ? `<div style="height:10px"></div><button class="btn alt" onclick="go('setup')">إكمال الإعداد الأولي (صلاحية الأرصدة الافتتاحية)</button>` : ''}</div>
+    <div class="card"><h3>المزامنة عند عودة الإنترنت</h3>
+    ${(() => { const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
+      return st ? `<p class="muted">الحالة: ${st.enabled ? 'مفعلة' : 'غير مفعلة بعد — تُفعّل بعد تأكيد الشركة البيانات'} ·
+      الاتصال: ${st.online ? 'متصل' : 'غير متصل، العمل المحلي مستمر'} · حركات بانتظار الرفع: ${st.pending}
+      ${st.lastSync ? ' · آخر مزامنة: ' + esc(st.lastSync.slice(0,16).replace('T',' ')) : ''}
+      ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>` : ''; })()}
+    ${user.role === 'admin' ? `<label>رمز المزامنة (من إعدادات Cloudflare، لا يُشارك)</label>
+    <input id="sync_token" type="password" autocomplete="off">
+    <div class="btnrow"><button class="btn alt" onclick="SudaroofClientSync.setEnabled(true,$('sync_token').value);render()">تفعيل المزامنة</button>
+    <button class="btn" onclick="doSync()">مزامنة الآن</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
     <div class="card"><h3>نسخة احتياطية</h3>
     <p class="muted">نزّل نسخة من البيانات واحفظها في مكان آمن.</p>
     <button class="btn alt" onclick="download('نسخة-سوداروف.json',JSON.stringify(S),'application/json')">تنزيل نسخة</button>
@@ -1208,3 +1266,12 @@ function restore(input, fromRecovery) {
 load(); applyMode(); pickRole('admin'); refreshBioUI();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(() => {});
+
+async function doSync() {
+  try { const r = await SudaroofClientSync.syncNow(S);
+    msg('تمت المزامنة: رُفعت ' + (r.applied || []).length + ' حركة' +
+      ((r.conflicts || []).length ? '، و' + r.conflicts.length + ' تعارض يحتاج قرار المدير.' : '.'), true);
+  } catch (e) { msg(friendly(e), false); }
+  render();
+}
+window.__sudaroofState = S;

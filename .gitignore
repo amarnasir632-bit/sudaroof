@@ -10,3 +10,6 @@ node_modules/
 *.log
 sudaroof-backup*.json
 *corrupt_backup*
+desktop/node_modules/
+desktop/dist/
+desktop/package-lock.json
