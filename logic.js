@@ -90,6 +90,11 @@
       if (components.length !== 2)
         throw new Error('طين A/B يحتاج مادتين مختلفتين بالضبط: الطرف A والطرف B. اختر مادتين مختلفتين ثم حاول مرة أخرى.');
       components = components.map((c, idx) => ({ ...c, part: idx === 0 ? 'A' : 'B' }));
+      for (const c of components) {
+        const comp = itemById(S, c.itemId);
+        if (!DECIMAL_UNITS.includes(comp.unit) && !Number.isInteger(c.qty))
+          throw new Error('نسبة الطرف «' + comp.name + '» يجب أن تكون عددًا صحيحًا لأن وحدته «' + comp.unit + '» معدودة. صحّح النسبة ثم حاول مرة أخرى.');
+      }
     }
     const item = { id: uid('i'), name: String(d.name).trim(), unit: d.unit || (isAB ? 'مجموعة' : 'قطعة'),
       category: d.category || (isAB ? 'طين A/B' : ''), kind: isAB ? 'ab' : (d.composite ? 'composite' : 'item'),
@@ -198,6 +203,9 @@
       if (i.createdAt && !validDate(i.createdAt)) bad('تاريخ إنشاء الصنف «' + i.name + '» فاسد.');
       if (i.kind === 'ab' && (!Array.isArray(i.components) || i.components.length !== 2))
         bad('طين A/B «' + i.name + '» يجب أن يكون له طرفان بالضبط.');
+      if (i.kind === 'ab' && Array.isArray(i.components) &&
+          (i.components[0].itemId === i.components[1].itemId || i.components.some(c => c.itemId === i.id)))
+        bad('طين A/B «' + i.name + '» طرفاه مادة واحدة أو يحتوي نفسه.');
       if (i.composite) {
         if (!Array.isArray(i.components) || !i.components.length) bad('الصنف المركب «' + i.name + '» بلا مكوّنات.');
         for (const c of i.components) {
@@ -281,7 +289,7 @@
     if (item && item.composite) {
       const comps = aggregatedComponents(item);
       if (!comps.length) return 0;
-      return Math.min(...comps.map(c => Math.floor(available(S, c.itemId, wh) / c.qty)));
+      return Math.min(...comps.map(c => Math.floor((available(S, c.itemId, wh) + 1e-9) / c.qty)));
     }
     // شامل الدفعات السالبة إن وجدت حتى تظهر ولا تُخفى
     return allBatchesOf(S, itemId, wh).reduce((s, b) => s + b.qty, 0);
@@ -304,7 +312,7 @@
     const parts = aggregatedComponents(item).map((c, idx) => {
       const comp = itemById(S, c.itemId);
       const stock = available(S, c.itemId, wh);
-      const sets = Math.floor(stock / c.qty);
+      const sets = Math.floor((stock + 1e-9) / c.qty);
       return { part: (item.components.find(x => x.itemId === c.itemId) || {}).part || (idx === 0 ? 'A' : 'B'),
         itemId: c.itemId, name: comp ? comp.name : '?', unit: comp ? comp.unit : '',
         ratio: c.qty, stock, sets, surplus: stock - sets * c.qty };
@@ -697,7 +705,11 @@
         else if (b.expiry <= limit) out.expiring.push(row);
       }
     }
-    for (const r of abReport(S).rows) if (r.imbalanced) out.abImbalanced.push(r);
+    for (const r of abReport(S).rows) {
+      if (r.imbalanced) out.abImbalanced.push(r);
+      if (r.item.min > 0 && r.completeSets <= r.item.min)
+        out.low.push({ item: r.item, warehouse: r.warehouse, balance: r.completeSets });
+    }
     return out;
   }
   /**

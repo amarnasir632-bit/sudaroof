@@ -29,9 +29,16 @@
     const key = (itemId, wh) => itemId + '@' + wh;
     for (const m of movements || []) {
       if (known.has(m.id)) { applied.push({ id: m.id, duplicate: true }); continue; }
+      if (!m.type || !/^(in_|out_|transfer|count_adjust|req_damaged|correction)/.test(m.type) ||
+          !isFinite(+m.qty) || (m.type !== 'count_adjust' && !(+m.qty > 0))) {
+        conflicts.push({ id: m.id, reason: 'حركة غير صالحة على الخادم (نوع أو كمية). تحتاج مراجعة المدير.' }); continue;
+      }
       const parts = (m.batches && m.batches.length)
         ? m.batches.map(p => ({ itemId: p.itemId || m.itemId, qty: +p.qty }))
         : [{ itemId: m.itemId, qty: +m.qty }];
+      if (parts.some(x => !isFinite(x.qty) || !(x.qty > 0))) {
+        conflicts.push({ id: m.id, reason: 'كميات دفعات الحركة غير صالحة على الخادم.' }); continue;
+      }
       if (m.type && m.type.startsWith('out_')) {
         const need = {};
         for (const p of parts) need[key(p.itemId, m.warehouseId)] = (need[key(p.itemId, m.warehouseId)] || 0) + p.qty;
@@ -55,7 +62,9 @@
       } else if (m.type === 'correction') {
         conflicts.push({ id: m.id, reason: 'حركة تصحيح تحتاج مراجعة المدير على الخادم قبل تطبيق أثرها.' }); continue;
       } else if (m.type === 'transfer') {
-        const short = parts.filter(p => (balances[key(p.itemId, m.warehouseId)] || 0) < p.qty);
+        const needT = {};
+        for (const p of parts) needT[p.itemId] = (needT[p.itemId] || 0) + p.qty;
+        const short = Object.entries(needT).filter(([id, q]) => (balances[key(id, m.warehouseId)] || 0) < q);
         if (short.length) { conflicts.push({ id: m.id, reason: 'رصيد مخزن المصدر على الخادم لا يكفي للتحويل.' }); continue; }
         for (const p of parts) {
           balances[key(p.itemId, m.warehouseId)] -= p.qty;

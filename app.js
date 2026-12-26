@@ -455,7 +455,9 @@ function itemDetail(id) {
     <div class="bal" style="font-size:38px;font-weight:800">${S.warehouses.map(w => L.balance(S, id, w.id)).reduce((a, b) => a + b, 0)} <small style="font-size:16px;color:var(--muted)">${esc(item.unit)} — ${S.warehouses.map(w => esc(w.name) + ' ' + L.balance(S, id, w.id)).join(' · ')}</small></div>
     <div class="acts" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px">
       <button class="act-out" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:800;border:0${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? ';opacity:.45' : ''}" ${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? 'disabled title="نافد — لا يمكن صرفه"' : `onclick="startWizard('out','${id}')"`}>صرف</button>
-      <button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${id}')">استلام</button></div></div>
+      ${item.kind === 'ab'
+        ? item.components.map(c => `<button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${c.itemId}')">استلام الطرف ${c.part}</button>`).join('')
+        : `<button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${id}')">استلام</button>`}</div></div>
     ${item.kind === 'ab' ? `<div class="card"><h3>حالة الطرفين والمجموعات الكاملة</h3>
       ${S.warehouses.map(w => { const st = L.abStatus(S, id, w.id); return `<div class="itemcard"><div class="top"><b>${esc(w.name)}</b>
         <span class="badge ${st.imbalanced ? 'b-amber' : 'b-green'}">${st.completeSets} مجموعة كاملة${st.imbalanced ? ' · عدم توازن' : ''}</span></div>
@@ -941,7 +943,7 @@ function abReportHtml() {
   if (!rep.rows.length) return `<div class="card"><h3>طين A/B</h3>
     <p class="muted">لا يوجد طين A/B معرف بعد. أضفه من شاشة الأصناف: الطرف A والطرف B ونسبة كل مجموعة.</p></div>`;
   return `<div class="card"><h3>طين A/B — المجموعات الكاملة وعدم التوازن</h3>
-    <p class="muted">${rep.completeSets} مجموعة كاملة في كل المخازن · ${rep.imbalanced} حالة عدم توازن تحتاج إكمال الطرف الناقص.</p>
+    <p class="muted">مجموع المجموعات الكاملة لكل نظام على حدة: ${rep.completeSets} (قد تتشارك الأنظمة مادة واحدة فلا يُجمع كمخزون واحد) · ${rep.imbalanced} حالة عدم توازن تحتاج إكمال الطرف الناقص.</p>
     ${rep.rows.map(r => `<div class="itemcard"><div class="top"><b>${esc(r.item.name)}</b>
       <span class="badge ${r.imbalanced ? 'b-amber' : 'b-green'}">${r.completeSets} مجموعة كاملة</span></div>
       <div class="muted">${esc(r.warehouse.name)} · ${r.parts.map(x => x.part + ': ' + esc(x.name) + ' ' + x.stock + ' ' + esc(x.unit) + ' (فائض ' + x.surplus + ')').join(' · ')}</div>
@@ -1214,7 +1216,7 @@ function vSettings() {
       ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>` : ''; })()}
     ${user.role === 'admin' ? `<label>رمز المزامنة (من إعدادات Cloudflare، لا يُشارك)</label>
     <input id="sync_token" type="password" autocomplete="off">
-    <div class="btnrow"><button class="btn alt" onclick="SudaroofClientSync.setEnabled(true,$('sync_token').value);render()">تفعيل المزامنة</button>
+    <div class="btnrow"><button class="btn alt" onclick="enableSync()">تفعيل المزامنة</button>
     <button class="btn" onclick="doSync()">مزامنة الآن</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
     <div class="card"><h3>نسخة احتياطية</h3>
     <p class="muted">نزّل نسخة من البيانات واحفظها في مكان آمن.</p>
@@ -1267,6 +1269,12 @@ load(); applyMode(); pickRole('admin'); refreshBioUI();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(() => {});
 
+function enableSync() {
+  const t = $('sync_token').value.trim();
+  if (!t) { msg('اكتب رمز المزامنة أولًا. الرمز يضبطه المدير في Cloudflare ولا يُشارك.', false); return; }
+  SudaroofClientSync.setEnabled(true, t);
+  msg('فُعّلت المزامنة. ستُرفع الحركات المعلقة عند عودة الإنترنت.', true); render();
+}
 async function doSync() {
   try { const r = await SudaroofClientSync.syncNow(S);
     msg('تمت المزامنة: رُفعت ' + (r.applied || []).length + ' حركة' +

@@ -339,6 +339,11 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       if (components.length !== 2)
         throw new Error('طين A/B يحتاج مادتين مختلفتين بالضبط: الطرف A والطرف B. اختر مادتين مختلفتين ثم حاول مرة أخرى.');
       components = components.map((c, idx) => ({ ...c, part: idx === 0 ? 'A' : 'B' }));
+      for (const c of components) {
+        const comp = itemById(S, c.itemId);
+        if (!DECIMAL_UNITS.includes(comp.unit) && !Number.isInteger(c.qty))
+          throw new Error('نسبة الطرف «' + comp.name + '» يجب أن تكون عددًا صحيحًا لأن وحدته «' + comp.unit + '» معدودة. صحّح النسبة ثم حاول مرة أخرى.');
+      }
     }
     const item = { id: uid('i'), name: String(d.name).trim(), unit: d.unit || (isAB ? 'مجموعة' : 'قطعة'),
       category: d.category || (isAB ? 'طين A/B' : ''), kind: isAB ? 'ab' : (d.composite ? 'composite' : 'item'),
@@ -447,6 +452,9 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       if (i.createdAt && !validDate(i.createdAt)) bad('تاريخ إنشاء الصنف «' + i.name + '» فاسد.');
       if (i.kind === 'ab' && (!Array.isArray(i.components) || i.components.length !== 2))
         bad('طين A/B «' + i.name + '» يجب أن يكون له طرفان بالضبط.');
+      if (i.kind === 'ab' && Array.isArray(i.components) &&
+          (i.components[0].itemId === i.components[1].itemId || i.components.some(c => c.itemId === i.id)))
+        bad('طين A/B «' + i.name + '» طرفاه مادة واحدة أو يحتوي نفسه.');
       if (i.composite) {
         if (!Array.isArray(i.components) || !i.components.length) bad('الصنف المركب «' + i.name + '» بلا مكوّنات.');
         for (const c of i.components) {
@@ -530,7 +538,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     if (item && item.composite) {
       const comps = aggregatedComponents(item);
       if (!comps.length) return 0;
-      return Math.min(...comps.map(c => Math.floor(available(S, c.itemId, wh) / c.qty)));
+      return Math.min(...comps.map(c => Math.floor((available(S, c.itemId, wh) + 1e-9) / c.qty)));
     }
     // شامل الدفعات السالبة إن وجدت حتى تظهر ولا تُخفى
     return allBatchesOf(S, itemId, wh).reduce((s, b) => s + b.qty, 0);
@@ -553,7 +561,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     const parts = aggregatedComponents(item).map((c, idx) => {
       const comp = itemById(S, c.itemId);
       const stock = available(S, c.itemId, wh);
-      const sets = Math.floor(stock / c.qty);
+      const sets = Math.floor((stock + 1e-9) / c.qty);
       return { part: (item.components.find(x => x.itemId === c.itemId) || {}).part || (idx === 0 ? 'A' : 'B'),
         itemId: c.itemId, name: comp ? comp.name : '?', unit: comp ? comp.unit : '',
         ratio: c.qty, stock, sets, surplus: stock - sets * c.qty };
@@ -946,7 +954,11 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
         else if (b.expiry <= limit) out.expiring.push(row);
       }
     }
-    for (const r of abReport(S).rows) if (r.imbalanced) out.abImbalanced.push(r);
+    for (const r of abReport(S).rows) {
+      if (r.imbalanced) out.abImbalanced.push(r);
+      if (r.item.min > 0 && r.completeSets <= r.item.min)
+        out.low.push({ item: r.item, warehouse: r.warehouse, balance: r.completeSets });
+    }
     return out;
   }
   /**
@@ -1115,9 +1127,16 @@ window.SEED_ITEMS=[{"name": "2C", "opening": 2}, {"name": "2k", "opening": 221},
     const key = (itemId, wh) => itemId + '@' + wh;
     for (const m of movements || []) {
       if (known.has(m.id)) { applied.push({ id: m.id, duplicate: true }); continue; }
+      if (!m.type || !/^(in_|out_|transfer|count_adjust|req_damaged|correction)/.test(m.type) ||
+          !isFinite(+m.qty) || (m.type !== 'count_adjust' && !(+m.qty > 0))) {
+        conflicts.push({ id: m.id, reason: 'حركة غير صالحة على الخادم (نوع أو كمية). تحتاج مراجعة المدير.' }); continue;
+      }
       const parts = (m.batches && m.batches.length)
         ? m.batches.map(p => ({ itemId: p.itemId || m.itemId, qty: +p.qty }))
         : [{ itemId: m.itemId, qty: +m.qty }];
+      if (parts.some(x => !isFinite(x.qty) || !(x.qty > 0))) {
+        conflicts.push({ id: m.id, reason: 'كميات دفعات الحركة غير صالحة على الخادم.' }); continue;
+      }
       if (m.type && m.type.startsWith('out_')) {
         const need = {};
         for (const p of parts) need[key(p.itemId, m.warehouseId)] = (need[key(p.itemId, m.warehouseId)] || 0) + p.qty;
@@ -1141,7 +1160,9 @@ window.SEED_ITEMS=[{"name": "2C", "opening": 2}, {"name": "2k", "opening": 221},
       } else if (m.type === 'correction') {
         conflicts.push({ id: m.id, reason: 'حركة تصحيح تحتاج مراجعة المدير على الخادم قبل تطبيق أثرها.' }); continue;
       } else if (m.type === 'transfer') {
-        const short = parts.filter(p => (balances[key(p.itemId, m.warehouseId)] || 0) < p.qty);
+        const needT = {};
+        for (const p of parts) needT[p.itemId] = (needT[p.itemId] || 0) + p.qty;
+        const short = Object.entries(needT).filter(([id, q]) => (balances[key(id, m.warehouseId)] || 0) < q);
         if (short.length) { conflicts.push({ id: m.id, reason: 'رصيد مخزن المصدر على الخادم لا يكفي للتحويل.' }); continue; }
         for (const p of parts) {
           balances[key(p.itemId, m.warehouseId)] -= p.qty;
@@ -1659,7 +1680,9 @@ function itemDetail(id) {
     <div class="bal" style="font-size:38px;font-weight:800">${S.warehouses.map(w => L.balance(S, id, w.id)).reduce((a, b) => a + b, 0)} <small style="font-size:16px;color:var(--muted)">${esc(item.unit)} — ${S.warehouses.map(w => esc(w.name) + ' ' + L.balance(S, id, w.id)).join(' · ')}</small></div>
     <div class="acts" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px">
       <button class="act-out" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:800;border:0${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? ';opacity:.45' : ''}" ${((item.composite ? L.balance(S,id,'w1')+L.balance(S,id,'w2') : L.available(S,id,'w1')+L.available(S,id,'w2')) <= 0) ? 'disabled title="نافد — لا يمكن صرفه"' : `onclick="startWizard('out','${id}')"`}>صرف</button>
-      <button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${id}')">استلام</button></div></div>
+      ${item.kind === 'ab'
+        ? item.components.map(c => `<button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${c.itemId}')">استلام الطرف ${c.part}</button>`).join('')
+        : `<button class="act-in" style="min-height:56px;border-radius:12px;font-size:18px;font-weight:700;border:0" onclick="startWizard('in','${id}')">استلام</button>`}</div></div>
     ${item.kind === 'ab' ? `<div class="card"><h3>حالة الطرفين والمجموعات الكاملة</h3>
       ${S.warehouses.map(w => { const st = L.abStatus(S, id, w.id); return `<div class="itemcard"><div class="top"><b>${esc(w.name)}</b>
         <span class="badge ${st.imbalanced ? 'b-amber' : 'b-green'}">${st.completeSets} مجموعة كاملة${st.imbalanced ? ' · عدم توازن' : ''}</span></div>
@@ -2145,7 +2168,7 @@ function abReportHtml() {
   if (!rep.rows.length) return `<div class="card"><h3>طين A/B</h3>
     <p class="muted">لا يوجد طين A/B معرف بعد. أضفه من شاشة الأصناف: الطرف A والطرف B ونسبة كل مجموعة.</p></div>`;
   return `<div class="card"><h3>طين A/B — المجموعات الكاملة وعدم التوازن</h3>
-    <p class="muted">${rep.completeSets} مجموعة كاملة في كل المخازن · ${rep.imbalanced} حالة عدم توازن تحتاج إكمال الطرف الناقص.</p>
+    <p class="muted">مجموع المجموعات الكاملة لكل نظام على حدة: ${rep.completeSets} (قد تتشارك الأنظمة مادة واحدة فلا يُجمع كمخزون واحد) · ${rep.imbalanced} حالة عدم توازن تحتاج إكمال الطرف الناقص.</p>
     ${rep.rows.map(r => `<div class="itemcard"><div class="top"><b>${esc(r.item.name)}</b>
       <span class="badge ${r.imbalanced ? 'b-amber' : 'b-green'}">${r.completeSets} مجموعة كاملة</span></div>
       <div class="muted">${esc(r.warehouse.name)} · ${r.parts.map(x => x.part + ': ' + esc(x.name) + ' ' + x.stock + ' ' + esc(x.unit) + ' (فائض ' + x.surplus + ')').join(' · ')}</div>
@@ -2418,7 +2441,7 @@ function vSettings() {
       ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>` : ''; })()}
     ${user.role === 'admin' ? `<label>رمز المزامنة (من إعدادات Cloudflare، لا يُشارك)</label>
     <input id="sync_token" type="password" autocomplete="off">
-    <div class="btnrow"><button class="btn alt" onclick="SudaroofClientSync.setEnabled(true,$('sync_token').value);render()">تفعيل المزامنة</button>
+    <div class="btnrow"><button class="btn alt" onclick="enableSync()">تفعيل المزامنة</button>
     <button class="btn" onclick="doSync()">مزامنة الآن</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
     <div class="card"><h3>نسخة احتياطية</h3>
     <p class="muted">نزّل نسخة من البيانات واحفظها في مكان آمن.</p>
@@ -2471,6 +2494,12 @@ load(); applyMode(); pickRole('admin'); refreshBioUI();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(() => {});
 
+function enableSync() {
+  const t = $('sync_token').value.trim();
+  if (!t) { msg('اكتب رمز المزامنة أولًا. الرمز يضبطه المدير في Cloudflare ولا يُشارك.', false); return; }
+  SudaroofClientSync.setEnabled(true, t);
+  msg('فُعّلت المزامنة. ستُرفع الحركات المعلقة عند عودة الإنترنت.', true); render();
+}
 async function doSync() {
   try { const r = await SudaroofClientSync.syncNow(S);
     msg('تمت المزامنة: رُفعت ' + (r.applied || []).length + ' حركة' +
