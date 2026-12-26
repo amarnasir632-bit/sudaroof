@@ -35,7 +35,7 @@ function seed() {
     const unit = /gsm|mesh|fabric|tape/i.test(s.name) ? 'رول' : 'جردل';
     const item = L.addItem(S, admin, { name: s.name, unit, category: categoryOf(s.name), min: 0, hasExpiry: !/mesh|tape|fabric|packers/i.test(s.name) });
     if (s.opening > 0)
-      S.batches.push({ id: L.uid('b'), unknownExpiry: item.hasExpiry, itemId: item.id, warehouseId: 'w1', qty: s.opening,
+      S.batches.push({ id: L.uid('b'), unknownExpiry: item.hasExpiry, itemId: item.id, warehouseId: 'w1', qty: s.opening, openingQty: s.opening,
         production: null, expiry: item.hasExpiry ? '2099-12-31' : null,
         receivedAt: '2026-01-01', source: 'opening', party: 'رصيد افتتاحي من Excel' });
   }
@@ -47,6 +47,7 @@ function seed() {
 let corruptRaw = null;
 /** يحفظ الحالة في localStorage؛ عند الامتلاء يعرض رسالة بما يجب فعله. */
 function save(silent) {
+  window.__sudaroofState = S;
   try { localStorage.setItem('sudaroof', JSON.stringify(S)); return true; }
   catch (e) {
     if (!silent) msg('لم تُحفظ البيانات: مساحة التخزين في هذا الجهاز ممتلئة أو غير متاحة. لم تُنفذ العملية، فلن تتكرر عند إعادة المحاولة. نزّل نسخة احتياطية الآن من الإعدادات، وحرّر مساحة في الجهاز، ثم أعد المحاولة.', false);
@@ -221,17 +222,31 @@ function enterApp(u, via) {
   $('who').innerHTML = esc(user.name) +
     ' <button class="noprint" onclick="location.reload()">تسجيل الخروج</button>';
   applyMode();
-  tab = (!S.settings.setupDone && user.role === 'admin') ? 'setup' : 'dash';
+  const mustPin = S.users.some(u => u.mustChangePin);
+  tab = mustPin ? 'settings' : ((!S.settings.setupDone && user.role === 'admin') ? 'setup' : 'dash');
   render();
-  if (via === 'pin') offerBio();
+  if (mustPin)
+    msg(user.role === 'admin'
+      ? 'قبل أي عمل: غيّر رقمي المدير والمستخدم التجريبيين من بطاقة الأرقام السرية هنا. لن يفتح بقية التطبيق قبل تغييرهما.'
+      : 'الأرقام السرية ما زالت تجريبية. اطلب من المدير تغييرها؛ لن يفتح بقية التطبيق قبل ذلك.', false);
+  else if (via === 'pin') offerBio();
 }
 /** تسجيل دخول يدوي بالرقم السري مع عرض تفعيل البصمة بعده. */
 function doLogin() {
+  const lockUntil = +(localStorage.getItem('sr_pin_lock') || 0);
+  if (Date.now() < lockUntil) {
+    $('loginMsg').textContent = 'محاولات كثيرة خاطئة. انتظر دقيقة ثم حاول مرة أخرى.';
+    $('loginMsg').className = 'msg err'; return;
+  }
   const u = S.users.find(x => x.role === loginRole);
-  if (!u || u.pin !== $('loginPin').value) {
+  if (!u || !L.verifyPin(u, $('loginPin').value)) {
+    const fails = (+(localStorage.getItem('sr_pin_fails') || 0)) + 1;
+    localStorage.setItem('sr_pin_fails', fails);
+    if (fails >= 5) { localStorage.setItem('sr_pin_lock', Date.now() + 60000); localStorage.setItem('sr_pin_fails', 0); }
     $('loginMsg').textContent = 'الرقم السري غير صحيح. حاول مرة أخرى، وتأكد أنك اخترت المدير أو المستخدم بصورة صحيحة.';
     $('loginMsg').className = 'msg err'; return;
   }
+  localStorage.removeItem('sr_pin_fails'); localStorage.removeItem('sr_pin_lock');
   enterApp(u, 'pin');
 }
 
@@ -241,7 +256,14 @@ const TABS = [['dash', 'الرئيسية', IC.home], ['stock', 'الرصيد', I
   ['items', 'الأصناف', ''], ['reports', 'التقارير', ''], ['settings', 'الإعدادات', '']];
 const PHONE_TABS = [['dash', 'الرئيسية', IC.home], ['stock', 'الرصيد', IC.stock], ['out', 'صرف', IC.out],
   ['in', 'استلام', IC.in], ['more', 'المزيد', IC.more]];
-function go(t) { tab = t; clearMsg(); render(); window.scrollTo(0, 0); }
+function go(t) {
+  if (S.users.some(u => u.mustChangePin) && t !== 'settings') {
+    tab = 'settings'; render();
+    msg('غيّر الأرقام السرية التجريبية أولًا من بطاقة الأرقام السرية، ثم يفتح بقية التطبيق.', false);
+    return;
+  }
+  tab = t; clearMsg(); render(); window.scrollTo(0, 0);
+}
 /** يرسم الشاشة الحالية حسب التبويب والوضع. */
 function render() {
   const tabs = uiMode === 'phone' ? PHONE_TABS : TABS;
@@ -361,6 +383,9 @@ function vDash() {
       <button class="tile" onclick="go('stock')"><span class="ic">${IC.stock}</span><b>عرض الرصيد</b><span>المتوفر وتاريخ صلاحيته</span></button>
       <button class="tile" onclick="go('stock');setTimeout(()=>{const i=$('stockSearch');if(i)i.focus()},60)"><span class="ic">${IC.search}</span><b>ابحث عن صنف</b><span>اكتب جزء من اسمه</span></button>
     </div>
+    ${(() => { const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
+      return st && st.conflicts.length && user.role === 'admin'
+        ? `<button class="alert bad" onclick="go('settings')"><b>${st.conflicts.length}</b> تعارض مزامنة يحتاج قرارك — اضغط لمراجعته في الإعدادات</button>` : ''; })()}
     ${pending && user.role === 'admin' ? `<button class="alert" onclick="go('adjust')"><b>${pending}</b> طلب إرجاع/تالف بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
     ${S.counts.some(c => c.status === 'draft') && user.role === 'admin' ? `<button class="alert" onclick="go('count')">جرد مسودة بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
     ${al.negative.length ? `<div class="alert bad"><b>${al.negative.length}</b> دفعة بكمية سالبة ظاهرة في الرصيد — يلزم تصحيحها من المدير قبل أي صرف منها</div>` : ''}
@@ -1196,10 +1221,22 @@ function vSettings() {
     <div class="card"><h3>تنبيه الصلاحية</h3>
     <label>نبّهني قبل انتهاء الصلاحية بعدد أيام</label>
     <input id="s_days" type="number" value="${S.settings.alertDays}">
-    <label>رقمي السري الجديد (اتركه فارغًا إن لم ترد تغييره)</label>
-    <input id="s_pin" inputmode="numeric">
     <div style="height:12px"></div>
-    ${user.role === 'admin' ? `<button class="btn" onclick="act(()=>L.updateSettings(S,user,{alertDays:$('s_days').value,pin:$('s_pin').value||null}),'تم حفظ الإعدادات.')">حفظ</button>` : '<p class="muted">تغيير الإعدادات للمدير فقط.</p>'}</div>
+    ${user.role === 'admin' ? `<button class="btn" onclick="act(()=>L.updateSettings(S,user,{alertDays:$('s_days').value}),'تم حفظ تنبيه الصلاحية.')">حفظ</button>` : '<p class="muted">تغيير الإعدادات للمدير فقط.</p>'}</div>
+    <div class="card"><h3>الأرقام السرية</h3>
+    ${S.users.some(u => u.mustChangePin) ? '<p class="msg err">ما زال رقم سري تجريبي مستخدمًا. غيّر الرقمين معًا؛ لن يفتح بقية التطبيق قبل ذلك.</p>' : ''}
+    ${user.role === 'admin' ? `
+    <label>رقم المدير السري الجديد (4 خانات على الأقل، اتركه فارغًا إن لم ترد تغييره)</label>
+    <input id="s_pin" type="password" inputmode="numeric" autocomplete="new-password">
+    <label>أعد كتابة رقم المدير الجديد للتأكيد</label>
+    <input id="s_pin2" type="password" inputmode="numeric" autocomplete="new-password">
+    <label>رقم المستخدم السري الجديد (4 خانات على الأقل، اتركه فارغًا إن لم ترد تغييره)</label>
+    <input id="s_userpin" type="password" inputmode="numeric" autocomplete="new-password">
+    <label>أعد كتابة رقم المستخدم الجديد للتأكيد</label>
+    <input id="s_userpin2" type="password" inputmode="numeric" autocomplete="new-password">
+    <div style="height:12px"></div>
+    <button class="btn" onclick="savePins()">حفظ الأرقام السرية</button>`
+    : '<p class="muted">تغيير الأرقام السرية للمدير فقط. اطلب منه تغييرها.</p>'}</div>
     <div class="card"><h3>الدخول بالبصمة / Face ID</h3>
     <p class="muted">${bioNote() || (bioCred(user.role) ? 'مفعّلة لك على هذا الجهاز.' : 'غير مفعّلة بعد على هذا الجهاز.')}</p>
     ${bioCred(user.role) ? '<button class="btn danger" onclick="disableBio()">إلغاء البصمة</button>'
@@ -1213,14 +1250,21 @@ function vSettings() {
       return st ? `<p class="muted">الحالة: ${st.enabled ? 'مفعلة' : 'غير مفعلة بعد — تُفعّل بعد تأكيد الشركة البيانات'} ·
       الاتصال: ${st.online ? 'متصل' : 'غير متصل، العمل المحلي مستمر'} · حركات بانتظار الرفع: ${st.pending}
       ${st.lastSync ? ' · آخر مزامنة: ' + esc(st.lastSync.slice(0,16).replace('T',' ')) : ''}
-      ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>` : ''; })()}
+      ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>
+      ${st.conflicts.map(c => { const sm = c.summary || {};
+        const it = S.items.find(i => i.id === sm.itemId), wh = S.warehouses.find(w => w.id === sm.warehouseId);
+        return `<div class="itemcard"><b>تعارض مزامنة: ${esc(it ? it.name : (sm.itemId || 'حركة'))}</b>
+        <div class="muted">الكمية ${esc(sm.qty ?? '')} · ${esc(wh ? wh.name : (sm.warehouseId || ''))} · ${esc(sm.date || '')}${sm.receipt ? ' · رقم ' + esc(sm.receipt) : ''}<br>${esc(c.reason || '')}</div>
+        ${user.role === 'admin' ? `<button class="btn alt" onclick="dismissConflict('${esc(c.id)}')">تجاهل بعد المراجعة والتسوية</button>` : ''}</div>`; }).join('')}
+}` : ''; })()}
     ${user.role === 'admin' ? `<label>رمز المزامنة (من إعدادات Cloudflare، لا يُشارك)</label>
     <input id="sync_token" type="password" autocomplete="off">
     <div class="btnrow"><button class="btn alt" onclick="enableSync()">تفعيل المزامنة</button>
-    <button class="btn" onclick="doSync()">مزامنة الآن</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
+    <button class="btn" onclick="doSync()">مزامنة الآن</button>
+    <button class="btn danger" onclick="disableSync()">تعطيل المزامنة ومسح الرمز</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
     <div class="card"><h3>نسخة احتياطية</h3>
     <p class="muted">نزّل نسخة من البيانات واحفظها في مكان آمن.</p>
-    <button class="btn alt" onclick="download('نسخة-سوداروف.json',JSON.stringify(S),'application/json')">تنزيل نسخة</button>
+    ${user.role === 'admin' ? `<button class="btn alt" onclick="download('نسخة-سوداروف.json',JSON.stringify(S),'application/json')">تنزيل نسخة</button>` : '<p class="muted">تنزيل النسخة الاحتياطية للمدير فقط.</p>'}
     ${user.role === 'admin' ? '<label>استعادة من ملف نسخة احتياطية (للمدير فقط)</label><input type="file" accept=".json" onchange="restore(this)">' : '<p class="muted">استعادة النسخة الاحتياطية للمدير فقط.</p>'}
     ${user.role === 'admin' ? `<div style="height:16px"></div><h3>تصفير البيانات</h3>
     <p class="muted">يحذف كل الحركات المسجلة ويعود لبيانات Excel الافتتاحية. سننزّل نسخة احتياطية أولًا، ثم اكتب كلمة «تصفير» للتأكيد.</p>
@@ -1238,7 +1282,9 @@ function doReset() {
   askConfirm('تصفير كل البيانات؟', 'سننزّل نسخة احتياطية الآن، ثم نحذف الحركات المسجلة ونعود لبيانات Excel الافتتاحية. لا يمكن التراجع بعد ذلك إلا باستعادة النسخة.',
     'نعم، صفّر البيانات', () => {
       download('نسخة-قبل-التصفير.json', JSON.stringify(S), 'application/json');
-      localStorage.removeItem('sudaroof'); location.reload();
+      for (const k of ['sudaroof', 'sr_bio_admin', 'sr_bio_user', 'sudaroof_sync_v1',
+        'sr_pin_fails', 'sr_pin_lock']) localStorage.removeItem(k);
+      location.reload();
     });
 }
 function restore(input, fromRecovery) {
@@ -1256,6 +1302,7 @@ function restore(input, fromRecovery) {
       const oldS = S, oldUser = user;
       S = data;
       if (!save()) { S = oldS; user = oldUser; render(); return; }
+      localStorage.removeItem('sr_bio_admin'); localStorage.removeItem('sr_bio_user');
       if (fromRecovery) location.reload();
       else { msg('تمت استعادة النسخة الاحتياطية.', true); render(); }
     };
@@ -1269,17 +1316,46 @@ load(); applyMode(); pickRole('admin'); refreshBioUI();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(() => {});
 
+function savePins() {
+  const pin = $('s_pin').value, pin2 = $('s_pin2').value;
+  const upin = $('s_userpin').value, upin2 = $('s_userpin2').value;
+  if (pin !== pin2) { msg('رقم المدير وتأكيده مختلفان. أعد كتابتهما متطابقين.', false); return; }
+  if (upin !== upin2) { msg('رقم المستخدم وتأكيده مختلفان. أعد كتابتهما متطابقين.', false); return; }
+  if (!pin && !upin) { msg('اكتب رقمًا جديدًا واحدًا على الأقل ثم احفظ.', false); return; }
+  const changed = [pin && 'رقم المدير', upin && 'رقم المستخدم'].filter(Boolean).join(' و');
+  const ok = act(() => L.updateSettings(S, user, { pin: pin || null, userPin: upin || null }),
+    'تم تغيير ' + changed + '. أُلغيت البصمة السابقة؛ فعّلها من جديد إن أردت.');
+  if (ok) {
+    if (pin) localStorage.removeItem('sr_bio_admin');
+    if (upin) localStorage.removeItem('sr_bio_user');
+    render();
+    if (!S.users.some(u => u.mustChangePin)) msg('تم تغيير ' + changed + '. يمكنك الآن استخدام بقية التطبيق.', true);
+  }
+}
+function disableSync() {
+  askConfirm('تعطيل المزامنة؟', 'سيُمسح رمز المزامنة من هذا الجهاز وتتوقف الرفع التلقائي. الحركات المحلية تبقى كما هي.',
+    'نعم، عطّلها وامسح الرمز', () => { SudaroofClientSync.disable(); msg('عُطّلت المزامنة ومُسح رمزها من هذا الجهاز.', true); render(); });
+}
 function enableSync() {
   const t = $('sync_token').value.trim();
   if (!t) { msg('اكتب رمز المزامنة أولًا. الرمز يضبطه المدير في Cloudflare ولا يُشارك.', false); return; }
   SudaroofClientSync.setEnabled(true, t);
   msg('فُعّلت المزامنة. ستُرفع الحركات المعلقة عند عودة الإنترنت.', true); render();
 }
+function dismissConflict(id) {
+  askConfirm('تجاهل تعارض المزامنة؟', 'استخدم هذا فقط بعد مراجعة الحركة وتسوية الرصيد يدويًا إن لزم. لن تُرفع هذه الحركة مرة أخرى، وسيُبلَّغ الخادم بقرارك عند المزامنة التالية.',
+    'نعم، راجعتها وتجاهلها', () => { SudaroofClientSync.dismissConflict(id);
+      const st = SudaroofClientSync.status(S);
+      if (st.enabled && st.online) doSync();
+      else { msg('تُجاهل التعارض بقرار المدير. سيُبلَّغ الخادم عند المزامنة التالية.', true); render(); } });
+}
 async function doSync() {
   try { const r = await SudaroofClientSync.syncNow(S);
+    const nConf = (r.conflicts || []).length;
     msg('تمت المزامنة: رُفعت ' + (r.applied || []).length + ' حركة' +
-      ((r.conflicts || []).length ? '، و' + r.conflicts.length + ' تعارض يحتاج قرار المدير.' : '.'), true);
-  } catch (e) { msg(friendly(e), false); }
+      (nConf ? '، و' + nConf + ' تعارض يحتاج قرار المدير في هذه الشاشة.' : '.'), !nConf);
+  } catch (e) { msg(friendly(e) + ((e.applied || []).length
+      ? ' رُفعت قبل الفشل ' + e.applied.length + ' حركة وحُفظ تقدمها.' : ''), false); }
   render();
 }
 window.__sudaroofState = S;

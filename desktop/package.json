@@ -1,19 +1,33 @@
 {
   "name": "sudaroof-desktop",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "سودارووف الهندسية — نظام مخازن يعمل محليًا ويزامن عند عودة الإنترنت",
   "main": "main.js",
   "scripts": {
-    "start": "electron .",
-    "dist:win": "electron-builder --win portable --x64",
-    "dist:win:installer": "electron-builder --win nsis --x64"
+    "prepare": "node prepare.js",
+    "start": "node prepare.js && electron .",
+    "dist:win": "node prepare.js && electron-builder --win portable --x64",
+    "dist:win:installer": "node prepare.js && electron-builder --win nsis --x64"
   },
-  "devDependencies": { "electron": "^33.0.0", "electron-builder": "^25.0.0" },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
   "build": {
     "appId": "com.sudaroof.warehouse",
     "productName": "Sudaroof",
-    "files": ["main.js", "../index.html", "../app.js", "../logic.js", "../seed.js", "../sync-core.js", "../sync.js", "../fonts.css", "../logo.svg", "../manifest.json"],
-    "win": { "target": ["portable"], "signAndEditExecutable": false },
-    "portable": { "artifactName": "Sudaroof-${version}-portable.exe" }
+    "files": [
+      "main.js",
+      "app/**/*"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Sudaroof-${version}-portable.exe"
+    }
   }
 }

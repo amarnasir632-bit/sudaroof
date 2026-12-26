@@ -231,7 +231,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
   <div style="height:12px"></div>
   <button class="btn" onclick="doLogin()">دخول</button>
   <p id="bioNote" class="muted"></p>
-  <p class="muted">للتجربة: المدير 1234 — المستخدم 0000 (يمكن تغييرهما من الإعدادات)</p>
+  <p class="muted">الأرقام التجريبية يعطيك إياها المدير، وتُغيَّر من الإعدادات قبل أي استخدام فعلي.</p>
   <div id="loginMsg" class="msg"></div>
 </div>
 <div id="confirmBox" style="display:none;position:fixed;inset:0;background:#0008;z-index:50;align-items:center;justify-content:center;padding:18px">
@@ -284,14 +284,39 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     }
   }
 
+  // الرقم السري لا يُحفظ نصًا: ملح لكل مستخدم وبصمة مكررة. هذا فتح محلي فقط،
+  // لا مصادقة خادم؛ رقم من 4 خانات يُخمّن مهما كانت البصمة، لذا تغيير الافتراضي إلزامي.
+  function hashPin(pin, salt) {
+    let h1 = 0xdeadbeef ^ salt.length, h2 = 0x41c6ce57 ^ salt.length;
+    const str = salt + '|' + String(pin);
+    for (let round = 0; round < 2000; round++)
+      for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i) + round;
+        h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677);
+      }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+  }
+  function setPin(user, pin) {
+    user.pinSalt = uid('s'); user.pinHash = hashPin(pin, user.pinSalt);
+    delete user.pin; user.mustChangePin = false;
+  }
+  function verifyPin(user, pin) {
+    if (!user || pin == null || String(pin) === '') return false;
+    if (user.pinHash && user.pinSalt) return hashPin(pin, user.pinSalt) === user.pinHash;
+    return user.pin != null && String(user.pin) === String(pin); // توافق قبل الترقية فقط
+  }
+  const DEFAULT_PINS = ['1234', '0000'];
   function createState() {
+    const admin = { id: 'u1', name: 'المدير', role: 'admin', mustChangePin: true };
+    const staff = { id: 'u2', name: 'المستخدم', role: 'user', mustChangePin: true };
+    setPin(admin, DEFAULT_PINS[0]); admin.mustChangePin = true;
+    setPin(staff, DEFAULT_PINS[1]); staff.mustChangePin = true;
     return {
       schemaVersion: SCHEMA_VERSION,
       warehouses: [{ id: 'w1', name: 'المخزن الرئيسي' }, { id: 'w2', name: 'مخزن الخرطوم' }],
-      users: [
-        { id: 'u1', name: 'المدير', role: 'admin', pin: '1234' },
-        { id: 'u2', name: 'المستخدم', role: 'user', pin: '0000' }
-      ],
+      users: [admin, staff],
       items: [], batches: [], movements: [], counts: [], audit: [],
       receipts: {}, settings: { alertDays: 90, setupDone: false }
     };
@@ -373,7 +398,22 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       S.settings.alertDays = n;
     }
     if (d.setupDone != null) S.settings.setupDone = !!d.setupDone;
-    if (d.pin) user.pin = String(d.pin);
+    const changePin = (target, pin, label) => {
+      if (pin == null || pin === '') return;
+      const v = String(pin).trim();
+      if (v.length < 4) throw new Error('الرقم السري ' + label + ' قصير. اكتب 4 خانات على الأقل.');
+      if (DEFAULT_PINS.includes(v))
+        throw new Error('هذا رقم تجريبي معروف. اختر رقمًا سريًا جديدًا غير الافتراضي.');
+      setPin(target, v);
+    };
+    if (d.pin && d.userPin && String(d.pin).trim() === String(d.userPin).trim())
+      throw new Error('رقم المدير ورقم المستخدم واحد. اختر رقمين مختلفين حتى لا تختلط الصلاحيات.');
+    changePin(user, d.pin, 'للمدير');
+    if (d.userPin) {
+      const staff = S.users.find(u => u.role === 'user');
+      if (!staff) throw new Error('لا يوجد مستخدم عادي لتغيير رقمه السري.');
+      changePin(staff, d.userPin, 'للمستخدم');
+    }
     audit(S, user, 'تغيير إعدادات', '');
     return S.settings;
   }
@@ -442,6 +482,9 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     for (const u of S.users) {
       if (typeof u.name !== 'string' || !u.name.trim()) bad('مستخدم بلا اسم.');
       if (!['admin', 'user'].includes(u.role)) bad('دور مستخدم غير معروف.');
+      if (u.pinHash != null && (typeof u.pinHash !== 'string' || !u.pinHash ||
+          typeof u.pinSalt !== 'string' || !u.pinSalt)) bad('بصمة الرقم السري لمستخدم تالفة.');
+      if (u.pinHash == null && u.pin == null) bad('مستخدم بلا رقم سري؛ لن يستطيع الدخول.');
     }
     if (!S.users.some(u => u.role === 'admin')) bad('لا يوجد مستخدم مدير؛ لن يستطيع أحد الاعتماد أو الإعدادات.');
     const itemIds = ids(S.items, 'صنف');
@@ -469,6 +512,8 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       if (!whIds.has(b.warehouseId)) bad('دفعة في مخزن غير موجود.');
       if (typeof b.qty !== 'number' || !isFinite(b.qty)) bad('كمية دفعة غير رقمية.');
       if (b.qty < 0) bad('توجد دفعة بكمية سالبة (' + b.qty + ')؛ يلزم تصحيحها قبل الاستعادة.');
+      if (b.openingQty != null && (!isFinite(+b.openingQty) || +b.openingQty < 0))
+        bad('كمية افتتاحية لدفعة غير صحيحة.');
       for (const f of ['expiry', 'production', 'receivedAt'])
         if (b[f] && !validDate(b[f])) bad('تاريخ «' + f + '» في دفعة فاسد (' + b[f] + ').');
       if (b.production && b.expiry && !b.unknownExpiry && b.expiry <= b.production)
@@ -516,6 +561,14 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       S.schemaVersion = 2;
     }
     if (!S.receipts || typeof S.receipts !== 'object') S.receipts = {};
+    // ترقية: أي رقم سري نصي قديم يتحول لبصمة فور التحميل ولا يبقى في الحفظ التالي
+    // بذر قديم بلا openingQty وبلا حركات: الكمية الحالية هي الافتتاحية
+    if (!S.movements.length) for (const b of S.batches)
+      if (b.source === 'opening' && b.openingQty == null) b.openingQty = b.qty;
+    for (const u of S.users) if (u.pin != null) {
+      const wasDefault = DEFAULT_PINS.includes(String(u.pin));
+      setPin(u, u.pin); u.mustChangePin = wasDefault || !!u.mustChangePin;
+    }
     return S;
   }
   // استعادة نسخة احتياطية: للمدير فقط (شاشة الاسترداد عند تلف البيانات مسار منفصل)
@@ -683,7 +736,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     const mv = { id: uid('m'), date: d.date || today(), type: 'out_' + (d.type || 'sale'),
       itemId: d.itemId, warehouseId: d.warehouseId, qty, party: d.party || '',
       project: d.project || '', receipt: receipt || nextReceipt(S, d.warehouseId),
-      user: user.name, batches: plans.flatMap(p => p.plan.map(x => ({ ...x, itemId: p.itemId }))) };
+      user: user.name, composite: !!item.composite, batches: plans.flatMap(p => p.plan.map(x => ({ ...x, itemId: p.itemId }))) };
     S.movements.push(mv); audit(S, user, 'منصرف ' + (d.type || 'sale'), item.name + ' ×' + qty);
     return mv;
   }
@@ -870,7 +923,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
       const c0 = { id: uid('m'), date: today(), type: 'correction', itemId: mv.itemId,
         warehouseId: mv.warehouseId, qty: mv.qty, party: mv.party, project: mv.project,
         receipt: nextReceipt(S, mv.warehouseId), user: user.name, batches: [],
-        originalId: mv.id, note: 'إلغاء طلب معلق' + (reason ? ': ' + reason : '') };
+        originalId: mv.id, originalType: mv.type, originalStatus: mv.status, note: 'إلغاء طلب معلق' + (reason ? ': ' + reason : '') };
       S.movements.push(c0); mv.cancelledBy = c0.id;
       audit(S, user, 'إلغاء طلب', mv.id); return c0;
     }
@@ -908,7 +961,8 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     const c = { id: uid('m'), date: today(), type: 'correction', itemId: mv.itemId,
       warehouseId: mv.warehouseId, qty: mv.qty, party: mv.party, project: mv.project,
       receipt: nextReceipt(S, mv.warehouseId), user: user.name, batches: (inMv || mv).batches || [],
-      originalId: mv.id, note: 'تصحيح/إلغاء للحركة ' + (mv.receipt || mv.id) + (reason ? ': ' + reason : '') };
+      // أصل التصحيح هو حركة الدخول المرتبطة إن وجدت، لأنها ما يصل الخادم فعلًا
+      originalId: inMv ? inMv.id : mv.id, originalType: mv.type, originalStatus: mv.status || 'applied', note: 'تصحيح/إلغاء للحركة ' + (mv.receipt || mv.id) + (reason ? ': ' + reason : '') };
     S.movements.push(c);
     mv.cancelledBy = c.id;
     if (linkedReq && linkedReq.id !== mv.id) { linkedReq.cancelledBy = c.id; linkedReq.status = 'cancelled'; }
@@ -1084,7 +1138,7 @@ body.mode-phone .print-filters{grid-template-columns:1fr}
     deactivateItem, setItemMin, updateSettings, assertAdmin, transact, normalizeReceipt, validDate,
     receive, issue, transfer, requestAdjust, approveAdjust, createCount, approveCount, cancelCount,
     cancelMovement, undoLast, lastUndoable, setOpeningExpiry,
-    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid };
+    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid, verifyPin, hashPin };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.Sudaroof = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1097,83 +1151,184 @@ window.SEED_ITEMS=[{"name": "2C", "opening": 2}, {"name": "2k", "opening": 221},
 </script>
 <script>
 // سوداروف — قلب المزامنة (مشترك: متصفح/EXE وCloudflare Worker وNode للاختبار)
-// قاعدة صارمة: لا تُطبق حركة صرف تجعل رصيد الخادم سالبًا؛ تُرجع تعارضًا للمدير.
+// قاعدة صارمة: لا تُطبق حركة تجعل رصيد الخادم سالبًا؛ تُرجع تعارضًا للمدير.
+// المزامنة معطلة افتراضيًا حتى تأكيد الشركة البيانات.
 (function (root) {
   'use strict';
+  // أنواع الحركات المسموحة على الخادم بالضبط — لا بادئات مفتوحة (in_evil مرفوض)
+  const ALLOWED = new Set(['in_opening', 'in_supplier', 'in_return', 'out_sale', 'out_issue',
+    'transfer', 'req_damaged', 'count_adjust', 'correction']);
+  const validId = v => typeof v === 'string' && v === v.trim() && v !== '' && v.length <= 200 && !v.includes('@');
+  const validQty = v => typeof v === 'number' && isFinite(v) && Math.abs(v) <= 1e9;
+
   /** يبني قائمة انتظار من حركات لم تُزامن بعد. */
   function pendingMovements(state, syncedIds) {
     const done = new Set(syncedIds || []);
-    // بذر الافتتاحي: دفعات Excel ليست حركات، تُرسل أول مرة كوارد افتتاحي حتمي المعرف
+    const movements = state.movements || [];
+    const byId = new Map(movements.map(m => [m.id, m]));
+    // بذر الافتتاحي: كل دفعة حركة مستقلة بمعرفها، فلا تضيع دفعتان لنفس الصنف والمخزن
     const opening = (state.batches || []).filter(b => b.source === 'opening').map(b => {
-      let qty = b.qty;
-      for (const m of state.movements || [])
-        for (const part of m.batches || [])
-          if (part.batchId === b.id && (m.type.startsWith('out_') || m.type === 'transfer')) qty += part.qty;
-      return { id: 'opening_' + b.itemId + '_' + b.warehouseId, type: 'in_opening',
-        itemId: b.itemId, warehouseId: b.warehouseId, qty, date: b.receivedAt,
-        batches: [{ itemId: b.itemId, qty }] };
+      let qty = isFinite(+b.openingQty) ? +b.openingQty : b.qty;
+      if (!isFinite(+b.openingQty)) {
+        // توافق قديم: أعد الكمية الأصلية قبل الحركات المرتبطة بالدفعة
+        for (const m of movements) for (const part of m.batches || []) {
+          if (part.batchId !== b.id) continue;
+          if (m.type.startsWith('out_') || m.type === 'transfer' ||
+              (m.type === 'req_damaged' && m.status === 'approved')) qty += part.qty;
+          else if (m.type === 'correction') {
+            const orig = byId.get(m.originalId);
+            if (orig && (orig.type.startsWith('out_') || orig.type === 'req_damaged')) qty -= part.qty;
+            else if (orig && orig.type.startsWith('in_')) qty += part.qty;
+          }
+        }
+      }
+      return { id: 'opening_' + b.id, type: 'in_opening', itemId: b.itemId,
+        warehouseId: b.warehouseId, qty, date: b.receivedAt,
+        batches: [{ batchId: b.id, itemId: b.itemId, qty, expiry: b.unknownExpiry ? null : b.expiry }] };
     }).filter(m => m.qty > 0);
-    return [...opening, ...(state.movements || [])]
-      .filter(m => !done.has(m.id) && m.status !== 'pending' && m.status !== 'rejected');
+    return [...opening, ...movements].filter(m => m && m.type &&
+      !done.has(m.id) && m.status !== 'pending' && m.status !== 'rejected' &&
+      // تالف اعتُمد ثم أُلغي قبل المزامنة يصل مع تصحيحه فيتعادل الأثر على الخادم
+      (m.status !== 'cancelled' || (m.type === 'req_damaged' && m.approvedBy)) &&
+      // أثر المرتجع المعتمد تحمله حركة in_return المرتبطة؛ إرسال الطلب نفسه يضاعف الرصيد
+      m.type !== 'req_return');
   }
+
   /**
    * يقرر تطبيق حركات واردة على أرصدة خادم {itemId@warehouseId: qty}.
-   * @returns {{applied:Array, conflicts:Array, balances:object}} بلا تعديل المدخلات
+   * @param {object} serverBalances أرصدة الخادم الحالية
+   * @param {Array} movements حركات واردة بالترتيب الزمني
+   * @param {Array} knownIds معرفات مطبقة سابقًا على الخادم
+   * @param {Array|object} [knownMovements] حركات معروفة (لأصل التصحيح وكشف التصحيح المكرر)
+   * @returns {{applied:Array, conflicts:Array, balances:object, changedKeys:Array}} بلا تعديل المدخلات
    */
-  function planSync(serverBalances, movements, knownIds) {
+  function planSync(serverBalances, movements, knownIds, knownMovements) {
     const balances = { ...(serverBalances || {}) };
     const known = new Set(knownIds || []);
-    const applied = [], conflicts = [];
+    const applied = [], conflicts = [], changed = new Set();
     const key = (itemId, wh) => itemId + '@' + wh;
+    const knownById = new Map();
+    if (Array.isArray(knownMovements)) for (const m of knownMovements) if (m && m.id) knownById.set(m.id, m);
+    else if (knownMovements && typeof knownMovements === 'object')
+      for (const [id, m] of Object.entries(knownMovements)) knownById.set(id, m);
+    const correctedOriginals = new Set(
+      [...knownById.values()].filter(m => (m.type === 'correction' || m.type === 'dismissed') && m.originalId)
+        .map(m => m.originalId));
+    const batchById = new Map((movements || []).filter(m => m && m.id).map(m => [m.id, m]));
+    const conflict = (m, reason, extra) => conflicts.push({ id: m && m.id, reason,
+      summary: m ? { type: m.type, itemId: m.itemId, warehouseId: m.warehouseId,
+        toWarehouseId: m.toWarehouseId || null, qty: m.qty, date: m.date || null,
+        receipt: m.receipt || null, originalId: m.originalId || null } : null, ...(extra || {}) });
+    const add = (itemId, wh, delta) => {
+      const k = key(itemId, wh);
+      balances[k] = (balances[k] || 0) + delta;
+      if (Math.abs(balances[k]) < 1e-9) balances[k] = 0; // لا بقايا عشرية سالبة تصطدم بفحص D1
+      changed.add(k);
+    };
+    // خصم مجمّع ذري: يتحقق من الكل قبل خصم أي جزء
+    const deduct = (parts, wh) => {
+      const need = {};
+      for (const p of parts) need[p.itemId] = (need[p.itemId] || 0) + p.qty;
+      const short = Object.entries(need)
+        .filter(([id, q]) => (balances[key(id, wh)] || 0) < q - 1e-9)
+        .map(([id, q]) => ({ key: key(id, wh), need: q, available: balances[key(id, wh)] || 0 }));
+      if (short.length) return short;
+      for (const [id, q] of Object.entries(need)) add(id, wh, -q);
+      return null;
+    };
+    const partsOf = m => (Array.isArray(m.batches) && m.batches.length)
+      ? m.batches.map(p => ({ itemId: (p && p.itemId) || m.itemId, qty: p && p.qty }))
+      : [{ itemId: m.itemId, qty: m.qty }];
+
     for (const m of movements || []) {
+      if (!m || !validId(m.id)) { conflict(m, 'حركة بلا معرف صالح على الخادم. تحتاج مراجعة المدير.'); continue; }
       if (known.has(m.id)) { applied.push({ id: m.id, duplicate: true }); continue; }
-      if (!m.type || !/^(in_|out_|transfer|count_adjust|req_damaged|correction)/.test(m.type) ||
-          !isFinite(+m.qty) || (m.type !== 'count_adjust' && !(+m.qty > 0))) {
-        conflicts.push({ id: m.id, reason: 'حركة غير صالحة على الخادم (نوع أو كمية). تحتاج مراجعة المدير.' }); continue;
+      if (!ALLOWED.has(m.type) || !validId(m.itemId) || !validId(m.warehouseId) ||
+          !validQty(m.qty) || (m.type !== 'count_adjust' && !(m.qty > 0)) ||
+          (m.type !== 'req_damaged' && m.type !== 'correction' &&
+            ['pending', 'rejected', 'cancelled'].includes(m.status))) {
+        conflict(m, 'حركة غير صالحة على الخادم (نوع أو صنف أو مخزن أو كمية). تحتاج مراجعة المدير.'); continue;
       }
-      const parts = (m.batches && m.batches.length)
-        ? m.batches.map(p => ({ itemId: p.itemId || m.itemId, qty: +p.qty }))
-        : [{ itemId: m.itemId, qty: +m.qty }];
-      if (parts.some(x => !isFinite(x.qty) || !(x.qty > 0))) {
-        conflicts.push({ id: m.id, reason: 'كميات دفعات الحركة غير صالحة على الخادم.' }); continue;
+      if (m.batches != null && (!Array.isArray(m.batches) || m.batches.length > 100)) {
+        conflict(m, 'دفعات الحركة غير صالحة على الخادم.'); continue;
       }
-      if (m.type && m.type.startsWith('out_')) {
-        const need = {};
-        for (const p of parts) need[key(p.itemId, m.warehouseId)] = (need[key(p.itemId, m.warehouseId)] || 0) + p.qty;
-        const short = Object.entries(need).filter(([k, q]) => (balances[k] || 0) < q);
-        if (short.length) {
-          conflicts.push({ id: m.id, reason: 'رصيد الخادم لا يكفي؛ تطبيق الصرف سيجعل الرصيد سالبًا. يحتاج قرار المدير ومطابقة المخزن.',
-            short: short.map(([k, q]) => ({ key: k, need: q, available: balances[k] || 0 })) });
-          continue;
-        }
-        for (const [k, q] of Object.entries(need)) balances[k] = (balances[k] || 0) - q;
-      } else if (m.type && m.type.startsWith('in_')) {
-        for (const p of parts) balances[key(p.itemId, m.warehouseId)] = (balances[key(p.itemId, m.warehouseId)] || 0) + p.qty;
+      const parts = partsOf(m);
+      if (m.type !== 'count_adjust' &&
+          parts.some(p => !validId(p.itemId) || !validQty(p.qty) || !(p.qty > 0))) {
+        conflict(m, 'كميات دفعات الحركة غير صالحة على الخادم.'); continue;
+      }
+      // أجزاء حركة الصنف الواحد لصنفها نفسه؛ المركب وحده أجزاؤه مكونات مختلفة
+      if (!m.composite && m.type !== 'count_adjust' && m.type !== 'correction' &&
+          parts.some(p => p.itemId !== m.itemId)) {
+        conflict(m, 'دفعات الحركة لصنف آخر غير صنفها على الخادم. تحتاج مراجعة المدير.'); continue;
+      }
+      // مجموع الأجزاء يجب أن يساوي كمية الحركة إلا في صرف المركب (مكونات متعددة)
+      if ((['in_opening', 'in_supplier', 'in_return', 'transfer', 'req_damaged'].includes(m.type) ||
+           (m.type.startsWith('out_') && !m.composite)) &&
+          Math.abs(parts.reduce((s, p) => s + p.qty, 0) - m.qty) > 1e-9) {
+        conflict(m, 'مجموع دفعات الحركة لا يساوي كميتها على الخادم. تحتاج مراجعة المدير.'); continue;
+      }
+
+      if (m.type.startsWith('out_')) {
+        const short = deduct(parts, m.warehouseId);
+        if (short) { conflict(m, 'رصيد الخادم لا يكفي؛ تطبيق الصرف سيجعل الرصيد سالبًا. يحتاج قرار المدير ومطابقة المخزن.', { short }); continue; }
+      } else if (m.type.startsWith('in_')) {
+        for (const p of parts) add(p.itemId, m.warehouseId, p.qty);
       } else if (m.type === 'count_adjust') {
         const k = key(m.itemId, m.warehouseId), next = (balances[k] || 0) + (+m.qty || 0);
-        if (next < 0) { conflicts.push({ id: m.id, reason: 'تسوية الجرد ستجعل رصيد الخادم سالبًا؛ تحتاج مطابقة المدير.' }); continue; }
-        balances[k] = next;
-      } else if (m.type === 'req_damaged' && (m.status === 'approved' || m.approvedBy)) {
-        const k = key(m.itemId, m.warehouseId);
-        if ((balances[k] || 0) < m.qty) { conflicts.push({ id: m.id, reason: 'رصيد الخادم لا يكفي لخصم التالف المعتمد.' }); continue; }
-        balances[k] -= m.qty;
-      } else if (m.type === 'correction') {
-        conflicts.push({ id: m.id, reason: 'حركة تصحيح تحتاج مراجعة المدير على الخادم قبل تطبيق أثرها.' }); continue;
-      } else if (m.type === 'transfer') {
-        const needT = {};
-        for (const p of parts) needT[p.itemId] = (needT[p.itemId] || 0) + p.qty;
-        const short = Object.entries(needT).filter(([id, q]) => (balances[key(id, m.warehouseId)] || 0) < q);
-        if (short.length) { conflicts.push({ id: m.id, reason: 'رصيد مخزن المصدر على الخادم لا يكفي للتحويل.' }); continue; }
-        for (const p of parts) {
-          balances[key(p.itemId, m.warehouseId)] -= p.qty;
-          balances[key(p.itemId, m.toWarehouseId)] = (balances[key(p.itemId, m.toWarehouseId)] || 0) + p.qty;
+        if (next < -1e-9) { conflict(m, 'تسوية الجرد ستجعل رصيد الخادم سالبًا؛ تحتاج مطابقة المدير.'); continue; }
+        balances[k] = Math.max(0, next); changed.add(k);
+      } else if (m.type === 'req_damaged') {
+        // التالف لا يُخصم ولا يُعدّ مطبقًا إلا باعتماد صريح؛ غير المعتمد تعارض لا نجاح صامت
+        if (!(m.status === 'approved' || (m.status === 'cancelled' && m.approvedBy && m.cancelledBy))) {
+          conflict(m, 'طلب تالف غير معتمد وصل الخادم؛ لم يُخصم شيء. يعتمده المدير أولًا ثم يعاد الرفع.'); continue;
         }
+        const short = deduct(parts, m.warehouseId);
+        if (short) { conflict(m, 'رصيد الخادم لا يكفي لخصم التالف المعتمد.', { short }); continue; }
+      } else if (m.type === 'transfer') {
+        if (!validId(m.toWarehouseId) || m.toWarehouseId === m.warehouseId) {
+          conflict(m, 'تحويل بلا مخزن وجهة صالح مختلف عن المصدر؛ لم يُطبق. صحّح الوجهة ثم أعد الرفع.'); continue;
+        }
+        const short = deduct(parts, m.warehouseId);
+        if (short) { conflict(m, 'رصيد مخزن المصدر على الخادم لا يكفي للتحويل.', { short }); continue; }
+        for (const p of parts) add(p.itemId, m.toWarehouseId, p.qty);
+      } else if (m.type === 'correction') {
+        const orig = knownById.get(m.originalId) || batchById.get(m.originalId);
+        if (!m.originalId || correctedOriginals.has(m.originalId)) {
+          conflict(m, 'تصحيح مكرر أو بلا حركة أصلية؛ لم يُطبق مرتين. يراجعه المدير ويتجاهله بعد المراجعة إن كان مكررًا.'); continue;
+        }
+        if (!orig && ['pending', 'rejected', 'cancelled'].includes(m.originalStatus) &&
+            ['req_return', 'req_damaged'].includes(m.originalType)) {
+          // إلغاء طلب لم ينفذ أصلًا ولا أصل معروف: لا أثر على الرصيد
+        } else if (!orig || !(known.has(orig.id) || applied.some(a => a.id === orig.id))) {
+          conflict(m, 'حركة التصحيح وصلت قبل حركتها الأصلية أو بلا أصل معروف على الخادم؛ لم تُطبق. ارفع الأصلية أولًا أو تجاهلها بقرار المدير بعد المراجعة.'); continue;
+        } else {
+          // أجزاء العكس تُشتق من الأصل المحفوظ، لا مما يدعيه العميل في التصحيح
+          const cParts = partsOf(orig);
+          if (cParts.some(p => !validId(p.itemId) || !validQty(p.qty) || !(p.qty > 0))) {
+            conflict(m, 'دفعات حركة التصحيح غير صالحة على الخادم.'); continue;
+          }
+          if (orig.type.startsWith('in_') || orig.type === 'req_return') {
+            const short = deduct(cParts, orig.warehouseId);
+            if (short) { conflict(m, 'إلغاء الوارد سيجعل رصيد الخادم سالبًا لأن جزءًا صُرف؛ يحتاج قرار المدير.', { short }); continue; }
+          } else if (orig.type.startsWith('out_') || orig.type === 'req_damaged') {
+            for (const p of cParts) add(p.itemId, orig.warehouseId, p.qty);
+          } else if (orig.type === 'transfer') {
+            if (!validId(orig.toWarehouseId)) { conflict(m, 'أصل التصحيح تحويل بلا وجهة صالحة؛ يراجعه المدير.'); continue; }
+            const short = deduct(cParts, orig.toWarehouseId);
+            if (short) { conflict(m, 'إلغاء التحويل سيجعل رصيد مخزن الوجهة سالبًا؛ يحتاج قرار المدير.', { short }); continue; }
+            for (const p of cParts) add(p.itemId, orig.warehouseId, p.qty);
+          } else {
+            conflict(m, 'نوع الحركة الأصلية لا يقبل تصحيحًا تلقائيًا على الخادم؛ يراجعه المدير ويتجاهله بعد تسوية يدوية.'); continue;
+          }
+        }
+        correctedOriginals.add(m.originalId);
       }
-      known.add(m.id); applied.push({ id: m.id });
+      known.add(m.id); knownById.set(m.id, m); applied.push({ id: m.id });
     }
-    return { applied, conflicts, balances };
+    return { applied, conflicts, balances, changedKeys: [...changed] };
   }
-  const api = { pendingMovements, planSync };
+  const api = { pendingMovements, planSync, ALLOWED_TYPES: [...ALLOWED] };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.SudaroofSync = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1184,37 +1339,88 @@ window.SEED_ITEMS=[{"name": "2C", "opening": 2}, {"name": "2k", "opening": 221},
 // لا تُفعّل قبل تأكيد الشركة البيانات وضبط SYNC_TOKEN على Cloudflare.
 (function () {
   'use strict';
-  const KEY = 'sudaroof_sync_v1';
+  const KEY = 'sudaroof_sync_v1', CHUNK = 200;
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
   const save = v => localStorage.setItem(KEY, JSON.stringify(v));
+  let syncing = false;
+  const doneIds = s => [...(s.syncedIds || []), ...(s.dismissedIds || [])];
   function status(state) {
     const s = load();
-    const pending = window.SudaroofSync.pendingMovements(state, s.syncedIds || []);
+    const pending = window.SudaroofSync.pendingMovements(state, doneIds(s));
     return { enabled: !!s.enabled, pending: pending.length, conflicts: s.conflicts || [],
       lastSync: s.lastSync || null, online: navigator.onLine };
   }
   async function syncNow(state) {
+    if (syncing) throw new Error('المزامنة جارية الآن. انتظر حتى تنتهي ثم راجع النتيجة.');
     const s = load();
     if (!s.enabled) throw new Error('المزامنة غير مفعلة بعد. تُفعّل بعد تأكيد الشركة البيانات وضبط رمز المزامنة.');
+    if (!s.token) throw new Error('رمز المزامنة غير محفوظ. اكتبه من جديد في الإعدادات ثم فعّل المزامنة.');
     if (!navigator.onLine) throw new Error('لا يوجد اتصال بالإنترنت الآن. الحركات محفوظة محليًا وستُرفع عند عودة الاتصال.');
-    const pending = window.SudaroofSync.pendingMovements(state, s.syncedIds || []);
-    if (!pending.length) return { applied: [], conflicts: s.conflicts || [] };
-    const res = await fetch((s.endpoint || 'https://sudaroof.pages.dev/api/sync'), { method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + (s.token || '') },
-      body: JSON.stringify({ deviceId: s.deviceId || (s.deviceId = 'dev_' + Math.random().toString(36).slice(2)), movements: pending }) });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'فشلت المزامنة. الحركات ما زالت محفوظة محليًا؛ حاول مرة أخرى عند استقرار الاتصال.');
-    s.syncedIds = [...new Set([...(s.syncedIds || []), ...(data.applied || [])])];
-    s.conflicts = data.conflicts || []; s.lastSync = new Date().toISOString(); save(s);
-    return data;
+    const pending = window.SudaroofSync.pendingMovements(state, doneIds(s));
+    if (!pending.length && !(s.pendingDismissed || []).length)
+      return { applied: [], conflicts: s.conflicts || [] };
+    syncing = true;
+    const appliedAll = [], conflictById = new Map((s.conflicts || []).map(c => [c.id, c]));
+    try {
+      const chunks = [];
+      for (let i = 0; i < pending.length; i += CHUNK) chunks.push(pending.slice(i, i + CHUNK));
+      if (!chunks.length) chunks.push([]);
+      for (let i = 0; i < chunks.length; i++) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 30000);
+        let res;
+        try { res = await fetch(s.endpoint || 'https://sudaroof.pages.dev/api/sync', { method: 'POST', signal: ctl.signal,
+          headers: { 'content-type': 'application/json', authorization: 'Bearer ' + s.token },
+          body: JSON.stringify({ deviceId: s.deviceId || (s.deviceId =
+              'dev_' + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2))),
+            movements: chunks[i],
+            dismissedIds: i === 0 ? (s.pendingDismissed || []) : [] }) }); }
+        catch (e) { const err = new Error(e.name === 'AbortError'
+          ? 'تأخر رد خادم المزامنة. الحركات محفوظة محليًا؛ حاول مرة أخرى عند استقرار الاتصال.'
+          : 'تعذر الوصول لخادم المزامنة. الحركات محفوظة محليًا؛ حاول مرة أخرى عند عودة الاتصال.');
+          err.applied = appliedAll; throw err; }
+        finally { clearTimeout(timer); }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { const err = new Error(data.error ||
+          'فشلت المزامنة. الحركات ما زالت محفوظة محليًا؛ حاول مرة أخرى عند استقرار الاتصال.');
+          err.applied = appliedAll; throw err; }
+        const sentIds = new Set(chunks[i].map(m => m.id));
+        if (!Array.isArray(data.applied) || !Array.isArray(data.conflicts) ||
+            data.applied.some(id => !sentIds.has(id)))
+          throw new Error('رد خادم المزامنة غير مفهوم، فلم نعلّم أي حركة كمزامَنة. حاول مرة أخرى أو راجع المدير.');
+        appliedAll.push(...(data.applied || []));
+        s.syncedIds = [...new Set([...(s.syncedIds || []), ...(data.applied || [])])];
+        for (const id of data.applied || []) conflictById.delete(id);
+        for (const c of data.conflicts || []) conflictById.set(c.id, c);
+        if (i === 0 && Array.isArray(data.dismissedAck))
+          s.pendingDismissed = (s.pendingDismissed || []).filter(id => !data.dismissedAck.includes(id));
+        s.conflicts = [...conflictById.values()]; s.lastSync = new Date().toISOString(); save(s);
+      }
+      return { applied: appliedAll, conflicts: s.conflicts };
+    } finally { syncing = false; }
   }
   function setEnabled(enabled, token, endpoint) {
-    const s = load(); s.enabled = !!enabled;
-    if (token != null) s.token = token;
-    if (endpoint != null) s.endpoint = endpoint;
+    const s = load();
+    if (enabled && !(token || s.token))
+      throw new Error('اكتب رمز المزامنة أولًا. الرمز يضبطه المدير في Cloudflare ولا يُشارك.');
+    if (endpoint != null && endpoint !== '' &&
+        !/^https:\/\//.test(endpoint) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(endpoint))
+      throw new Error('عنوان المزامنة يجب أن يكون HTTPS. صحّح العنوان ثم حاول مرة أخرى.');
+    s.enabled = !!enabled;
+    if (token) s.token = token; // فارغ لا يمسح المحفوظ
+    if (endpoint) s.endpoint = endpoint;
     save(s); return status({ movements: [] });
   }
-  window.SudaroofClientSync = { status, syncNow, setEnabled };
+  /** قرار مدير: تجاهل تعارض بعد مراجعته وتسويته؛ يُبلَّغ الخادم عند المزامنة التالية. */
+  function dismissConflict(id) {
+    const s = load();
+    s.dismissedIds = [...new Set([...(s.dismissedIds || []), id])];
+    s.pendingDismissed = [...new Set([...(s.pendingDismissed || []), id])];
+    s.conflicts = (s.conflicts || []).filter(c => c.id !== id);
+    save(s);
+  }
+  function disable() { const s = load(); s.enabled = false; delete s.token; save(s); }
+  window.SudaroofClientSync = { status, syncNow, setEnabled, dismissConflict, disable };
   window.addEventListener('online', () => {
     const s = load();
     if (s.enabled && window.__sudaroofState) syncNow(window.__sudaroofState).catch(() => {});
@@ -1260,7 +1466,7 @@ function seed() {
     const unit = /gsm|mesh|fabric|tape/i.test(s.name) ? 'رول' : 'جردل';
     const item = L.addItem(S, admin, { name: s.name, unit, category: categoryOf(s.name), min: 0, hasExpiry: !/mesh|tape|fabric|packers/i.test(s.name) });
     if (s.opening > 0)
-      S.batches.push({ id: L.uid('b'), unknownExpiry: item.hasExpiry, itemId: item.id, warehouseId: 'w1', qty: s.opening,
+      S.batches.push({ id: L.uid('b'), unknownExpiry: item.hasExpiry, itemId: item.id, warehouseId: 'w1', qty: s.opening, openingQty: s.opening,
         production: null, expiry: item.hasExpiry ? '2099-12-31' : null,
         receivedAt: '2026-01-01', source: 'opening', party: 'رصيد افتتاحي من Excel' });
   }
@@ -1272,6 +1478,7 @@ function seed() {
 let corruptRaw = null;
 /** يحفظ الحالة في localStorage؛ عند الامتلاء يعرض رسالة بما يجب فعله. */
 function save(silent) {
+  window.__sudaroofState = S;
   try { localStorage.setItem('sudaroof', JSON.stringify(S)); return true; }
   catch (e) {
     if (!silent) msg('لم تُحفظ البيانات: مساحة التخزين في هذا الجهاز ممتلئة أو غير متاحة. لم تُنفذ العملية، فلن تتكرر عند إعادة المحاولة. نزّل نسخة احتياطية الآن من الإعدادات، وحرّر مساحة في الجهاز، ثم أعد المحاولة.', false);
@@ -1446,17 +1653,31 @@ function enterApp(u, via) {
   $('who').innerHTML = esc(user.name) +
     ' <button class="noprint" onclick="location.reload()">تسجيل الخروج</button>';
   applyMode();
-  tab = (!S.settings.setupDone && user.role === 'admin') ? 'setup' : 'dash';
+  const mustPin = S.users.some(u => u.mustChangePin);
+  tab = mustPin ? 'settings' : ((!S.settings.setupDone && user.role === 'admin') ? 'setup' : 'dash');
   render();
-  if (via === 'pin') offerBio();
+  if (mustPin)
+    msg(user.role === 'admin'
+      ? 'قبل أي عمل: غيّر رقمي المدير والمستخدم التجريبيين من بطاقة الأرقام السرية هنا. لن يفتح بقية التطبيق قبل تغييرهما.'
+      : 'الأرقام السرية ما زالت تجريبية. اطلب من المدير تغييرها؛ لن يفتح بقية التطبيق قبل ذلك.', false);
+  else if (via === 'pin') offerBio();
 }
 /** تسجيل دخول يدوي بالرقم السري مع عرض تفعيل البصمة بعده. */
 function doLogin() {
+  const lockUntil = +(localStorage.getItem('sr_pin_lock') || 0);
+  if (Date.now() < lockUntil) {
+    $('loginMsg').textContent = 'محاولات كثيرة خاطئة. انتظر دقيقة ثم حاول مرة أخرى.';
+    $('loginMsg').className = 'msg err'; return;
+  }
   const u = S.users.find(x => x.role === loginRole);
-  if (!u || u.pin !== $('loginPin').value) {
+  if (!u || !L.verifyPin(u, $('loginPin').value)) {
+    const fails = (+(localStorage.getItem('sr_pin_fails') || 0)) + 1;
+    localStorage.setItem('sr_pin_fails', fails);
+    if (fails >= 5) { localStorage.setItem('sr_pin_lock', Date.now() + 60000); localStorage.setItem('sr_pin_fails', 0); }
     $('loginMsg').textContent = 'الرقم السري غير صحيح. حاول مرة أخرى، وتأكد أنك اخترت المدير أو المستخدم بصورة صحيحة.';
     $('loginMsg').className = 'msg err'; return;
   }
+  localStorage.removeItem('sr_pin_fails'); localStorage.removeItem('sr_pin_lock');
   enterApp(u, 'pin');
 }
 
@@ -1466,7 +1687,14 @@ const TABS = [['dash', 'الرئيسية', IC.home], ['stock', 'الرصيد', I
   ['items', 'الأصناف', ''], ['reports', 'التقارير', ''], ['settings', 'الإعدادات', '']];
 const PHONE_TABS = [['dash', 'الرئيسية', IC.home], ['stock', 'الرصيد', IC.stock], ['out', 'صرف', IC.out],
   ['in', 'استلام', IC.in], ['more', 'المزيد', IC.more]];
-function go(t) { tab = t; clearMsg(); render(); window.scrollTo(0, 0); }
+function go(t) {
+  if (S.users.some(u => u.mustChangePin) && t !== 'settings') {
+    tab = 'settings'; render();
+    msg('غيّر الأرقام السرية التجريبية أولًا من بطاقة الأرقام السرية، ثم يفتح بقية التطبيق.', false);
+    return;
+  }
+  tab = t; clearMsg(); render(); window.scrollTo(0, 0);
+}
 /** يرسم الشاشة الحالية حسب التبويب والوضع. */
 function render() {
   const tabs = uiMode === 'phone' ? PHONE_TABS : TABS;
@@ -1586,6 +1814,9 @@ function vDash() {
       <button class="tile" onclick="go('stock')"><span class="ic">${IC.stock}</span><b>عرض الرصيد</b><span>المتوفر وتاريخ صلاحيته</span></button>
       <button class="tile" onclick="go('stock');setTimeout(()=>{const i=$('stockSearch');if(i)i.focus()},60)"><span class="ic">${IC.search}</span><b>ابحث عن صنف</b><span>اكتب جزء من اسمه</span></button>
     </div>
+    ${(() => { const st = window.SudaroofClientSync ? SudaroofClientSync.status(S) : null;
+      return st && st.conflicts.length && user.role === 'admin'
+        ? `<button class="alert bad" onclick="go('settings')"><b>${st.conflicts.length}</b> تعارض مزامنة يحتاج قرارك — اضغط لمراجعته في الإعدادات</button>` : ''; })()}
     ${pending && user.role === 'admin' ? `<button class="alert" onclick="go('adjust')"><b>${pending}</b> طلب إرجاع/تالف بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
     ${S.counts.some(c => c.status === 'draft') && user.role === 'admin' ? `<button class="alert" onclick="go('count')">جرد مسودة بانتظار اعتمادك — اضغط للمراجعة</button>` : ''}
     ${al.negative.length ? `<div class="alert bad"><b>${al.negative.length}</b> دفعة بكمية سالبة ظاهرة في الرصيد — يلزم تصحيحها من المدير قبل أي صرف منها</div>` : ''}
@@ -2421,10 +2652,22 @@ function vSettings() {
     <div class="card"><h3>تنبيه الصلاحية</h3>
     <label>نبّهني قبل انتهاء الصلاحية بعدد أيام</label>
     <input id="s_days" type="number" value="${S.settings.alertDays}">
-    <label>رقمي السري الجديد (اتركه فارغًا إن لم ترد تغييره)</label>
-    <input id="s_pin" inputmode="numeric">
     <div style="height:12px"></div>
-    ${user.role === 'admin' ? `<button class="btn" onclick="act(()=>L.updateSettings(S,user,{alertDays:$('s_days').value,pin:$('s_pin').value||null}),'تم حفظ الإعدادات.')">حفظ</button>` : '<p class="muted">تغيير الإعدادات للمدير فقط.</p>'}</div>
+    ${user.role === 'admin' ? `<button class="btn" onclick="act(()=>L.updateSettings(S,user,{alertDays:$('s_days').value}),'تم حفظ تنبيه الصلاحية.')">حفظ</button>` : '<p class="muted">تغيير الإعدادات للمدير فقط.</p>'}</div>
+    <div class="card"><h3>الأرقام السرية</h3>
+    ${S.users.some(u => u.mustChangePin) ? '<p class="msg err">ما زال رقم سري تجريبي مستخدمًا. غيّر الرقمين معًا؛ لن يفتح بقية التطبيق قبل ذلك.</p>' : ''}
+    ${user.role === 'admin' ? `
+    <label>رقم المدير السري الجديد (4 خانات على الأقل، اتركه فارغًا إن لم ترد تغييره)</label>
+    <input id="s_pin" type="password" inputmode="numeric" autocomplete="new-password">
+    <label>أعد كتابة رقم المدير الجديد للتأكيد</label>
+    <input id="s_pin2" type="password" inputmode="numeric" autocomplete="new-password">
+    <label>رقم المستخدم السري الجديد (4 خانات على الأقل، اتركه فارغًا إن لم ترد تغييره)</label>
+    <input id="s_userpin" type="password" inputmode="numeric" autocomplete="new-password">
+    <label>أعد كتابة رقم المستخدم الجديد للتأكيد</label>
+    <input id="s_userpin2" type="password" inputmode="numeric" autocomplete="new-password">
+    <div style="height:12px"></div>
+    <button class="btn" onclick="savePins()">حفظ الأرقام السرية</button>`
+    : '<p class="muted">تغيير الأرقام السرية للمدير فقط. اطلب منه تغييرها.</p>'}</div>
     <div class="card"><h3>الدخول بالبصمة / Face ID</h3>
     <p class="muted">${bioNote() || (bioCred(user.role) ? 'مفعّلة لك على هذا الجهاز.' : 'غير مفعّلة بعد على هذا الجهاز.')}</p>
     ${bioCred(user.role) ? '<button class="btn danger" onclick="disableBio()">إلغاء البصمة</button>'
@@ -2438,14 +2681,21 @@ function vSettings() {
       return st ? `<p class="muted">الحالة: ${st.enabled ? 'مفعلة' : 'غير مفعلة بعد — تُفعّل بعد تأكيد الشركة البيانات'} ·
       الاتصال: ${st.online ? 'متصل' : 'غير متصل، العمل المحلي مستمر'} · حركات بانتظار الرفع: ${st.pending}
       ${st.lastSync ? ' · آخر مزامنة: ' + esc(st.lastSync.slice(0,16).replace('T',' ')) : ''}
-      ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>` : ''; })()}
+      ${st.conflicts.length ? '<br>تعارضات تحتاج قرار المدير: ' + st.conflicts.length : ''}</p>
+      ${st.conflicts.map(c => { const sm = c.summary || {};
+        const it = S.items.find(i => i.id === sm.itemId), wh = S.warehouses.find(w => w.id === sm.warehouseId);
+        return `<div class="itemcard"><b>تعارض مزامنة: ${esc(it ? it.name : (sm.itemId || 'حركة'))}</b>
+        <div class="muted">الكمية ${esc(sm.qty ?? '')} · ${esc(wh ? wh.name : (sm.warehouseId || ''))} · ${esc(sm.date || '')}${sm.receipt ? ' · رقم ' + esc(sm.receipt) : ''}<br>${esc(c.reason || '')}</div>
+        ${user.role === 'admin' ? `<button class="btn alt" onclick="dismissConflict('${esc(c.id)}')">تجاهل بعد المراجعة والتسوية</button>` : ''}</div>`; }).join('')}
+}` : ''; })()}
     ${user.role === 'admin' ? `<label>رمز المزامنة (من إعدادات Cloudflare، لا يُشارك)</label>
     <input id="sync_token" type="password" autocomplete="off">
     <div class="btnrow"><button class="btn alt" onclick="enableSync()">تفعيل المزامنة</button>
-    <button class="btn" onclick="doSync()">مزامنة الآن</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
+    <button class="btn" onclick="doSync()">مزامنة الآن</button>
+    <button class="btn danger" onclick="disableSync()">تعطيل المزامنة ومسح الرمز</button></div>` : '<p class="muted">تفعيل المزامنة للمدير فقط.</p>'}</div>
     <div class="card"><h3>نسخة احتياطية</h3>
     <p class="muted">نزّل نسخة من البيانات واحفظها في مكان آمن.</p>
-    <button class="btn alt" onclick="download('نسخة-سوداروف.json',JSON.stringify(S),'application/json')">تنزيل نسخة</button>
+    ${user.role === 'admin' ? `<button class="btn alt" onclick="download('نسخة-سوداروف.json',JSON.stringify(S),'application/json')">تنزيل نسخة</button>` : '<p class="muted">تنزيل النسخة الاحتياطية للمدير فقط.</p>'}
     ${user.role === 'admin' ? '<label>استعادة من ملف نسخة احتياطية (للمدير فقط)</label><input type="file" accept=".json" onchange="restore(this)">' : '<p class="muted">استعادة النسخة الاحتياطية للمدير فقط.</p>'}
     ${user.role === 'admin' ? `<div style="height:16px"></div><h3>تصفير البيانات</h3>
     <p class="muted">يحذف كل الحركات المسجلة ويعود لبيانات Excel الافتتاحية. سننزّل نسخة احتياطية أولًا، ثم اكتب كلمة «تصفير» للتأكيد.</p>
@@ -2463,7 +2713,9 @@ function doReset() {
   askConfirm('تصفير كل البيانات؟', 'سننزّل نسخة احتياطية الآن، ثم نحذف الحركات المسجلة ونعود لبيانات Excel الافتتاحية. لا يمكن التراجع بعد ذلك إلا باستعادة النسخة.',
     'نعم، صفّر البيانات', () => {
       download('نسخة-قبل-التصفير.json', JSON.stringify(S), 'application/json');
-      localStorage.removeItem('sudaroof'); location.reload();
+      for (const k of ['sudaroof', 'sr_bio_admin', 'sr_bio_user', 'sudaroof_sync_v1',
+        'sr_pin_fails', 'sr_pin_lock']) localStorage.removeItem(k);
+      location.reload();
     });
 }
 function restore(input, fromRecovery) {
@@ -2481,6 +2733,7 @@ function restore(input, fromRecovery) {
       const oldS = S, oldUser = user;
       S = data;
       if (!save()) { S = oldS; user = oldUser; render(); return; }
+      localStorage.removeItem('sr_bio_admin'); localStorage.removeItem('sr_bio_user');
       if (fromRecovery) location.reload();
       else { msg('تمت استعادة النسخة الاحتياطية.', true); render(); }
     };
@@ -2494,17 +2747,46 @@ load(); applyMode(); pickRole('admin'); refreshBioUI();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http'))
   navigator.serviceWorker.register('sw.js').catch(() => {});
 
+function savePins() {
+  const pin = $('s_pin').value, pin2 = $('s_pin2').value;
+  const upin = $('s_userpin').value, upin2 = $('s_userpin2').value;
+  if (pin !== pin2) { msg('رقم المدير وتأكيده مختلفان. أعد كتابتهما متطابقين.', false); return; }
+  if (upin !== upin2) { msg('رقم المستخدم وتأكيده مختلفان. أعد كتابتهما متطابقين.', false); return; }
+  if (!pin && !upin) { msg('اكتب رقمًا جديدًا واحدًا على الأقل ثم احفظ.', false); return; }
+  const changed = [pin && 'رقم المدير', upin && 'رقم المستخدم'].filter(Boolean).join(' و');
+  const ok = act(() => L.updateSettings(S, user, { pin: pin || null, userPin: upin || null }),
+    'تم تغيير ' + changed + '. أُلغيت البصمة السابقة؛ فعّلها من جديد إن أردت.');
+  if (ok) {
+    if (pin) localStorage.removeItem('sr_bio_admin');
+    if (upin) localStorage.removeItem('sr_bio_user');
+    render();
+    if (!S.users.some(u => u.mustChangePin)) msg('تم تغيير ' + changed + '. يمكنك الآن استخدام بقية التطبيق.', true);
+  }
+}
+function disableSync() {
+  askConfirm('تعطيل المزامنة؟', 'سيُمسح رمز المزامنة من هذا الجهاز وتتوقف الرفع التلقائي. الحركات المحلية تبقى كما هي.',
+    'نعم، عطّلها وامسح الرمز', () => { SudaroofClientSync.disable(); msg('عُطّلت المزامنة ومُسح رمزها من هذا الجهاز.', true); render(); });
+}
 function enableSync() {
   const t = $('sync_token').value.trim();
   if (!t) { msg('اكتب رمز المزامنة أولًا. الرمز يضبطه المدير في Cloudflare ولا يُشارك.', false); return; }
   SudaroofClientSync.setEnabled(true, t);
   msg('فُعّلت المزامنة. ستُرفع الحركات المعلقة عند عودة الإنترنت.', true); render();
 }
+function dismissConflict(id) {
+  askConfirm('تجاهل تعارض المزامنة؟', 'استخدم هذا فقط بعد مراجعة الحركة وتسوية الرصيد يدويًا إن لزم. لن تُرفع هذه الحركة مرة أخرى، وسيُبلَّغ الخادم بقرارك عند المزامنة التالية.',
+    'نعم، راجعتها وتجاهلها', () => { SudaroofClientSync.dismissConflict(id);
+      const st = SudaroofClientSync.status(S);
+      if (st.enabled && st.online) doSync();
+      else { msg('تُجاهل التعارض بقرار المدير. سيُبلَّغ الخادم عند المزامنة التالية.', true); render(); } });
+}
 async function doSync() {
   try { const r = await SudaroofClientSync.syncNow(S);
+    const nConf = (r.conflicts || []).length;
     msg('تمت المزامنة: رُفعت ' + (r.applied || []).length + ' حركة' +
-      ((r.conflicts || []).length ? '، و' + r.conflicts.length + ' تعارض يحتاج قرار المدير.' : '.'), true);
-  } catch (e) { msg(friendly(e), false); }
+      (nConf ? '، و' + nConf + ' تعارض يحتاج قرار المدير في هذه الشاشة.' : '.'), !nConf);
+  } catch (e) { msg(friendly(e) + ((e.applied || []).length
+      ? ' رُفعت قبل الفشل ' + e.applied.length + ' حركة وحُفظ تقدمها.' : ''), false); }
   render();
 }
 window.__sudaroofState = S;

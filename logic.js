@@ -35,14 +35,39 @@
     }
   }
 
+  // الرقم السري لا يُحفظ نصًا: ملح لكل مستخدم وبصمة مكررة. هذا فتح محلي فقط،
+  // لا مصادقة خادم؛ رقم من 4 خانات يُخمّن مهما كانت البصمة، لذا تغيير الافتراضي إلزامي.
+  function hashPin(pin, salt) {
+    let h1 = 0xdeadbeef ^ salt.length, h2 = 0x41c6ce57 ^ salt.length;
+    const str = salt + '|' + String(pin);
+    for (let round = 0; round < 2000; round++)
+      for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i) + round;
+        h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677);
+      }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+  }
+  function setPin(user, pin) {
+    user.pinSalt = uid('s'); user.pinHash = hashPin(pin, user.pinSalt);
+    delete user.pin; user.mustChangePin = false;
+  }
+  function verifyPin(user, pin) {
+    if (!user || pin == null || String(pin) === '') return false;
+    if (user.pinHash && user.pinSalt) return hashPin(pin, user.pinSalt) === user.pinHash;
+    return user.pin != null && String(user.pin) === String(pin); // توافق قبل الترقية فقط
+  }
+  const DEFAULT_PINS = ['1234', '0000'];
   function createState() {
+    const admin = { id: 'u1', name: 'المدير', role: 'admin', mustChangePin: true };
+    const staff = { id: 'u2', name: 'المستخدم', role: 'user', mustChangePin: true };
+    setPin(admin, DEFAULT_PINS[0]); admin.mustChangePin = true;
+    setPin(staff, DEFAULT_PINS[1]); staff.mustChangePin = true;
     return {
       schemaVersion: SCHEMA_VERSION,
       warehouses: [{ id: 'w1', name: 'المخزن الرئيسي' }, { id: 'w2', name: 'مخزن الخرطوم' }],
-      users: [
-        { id: 'u1', name: 'المدير', role: 'admin', pin: '1234' },
-        { id: 'u2', name: 'المستخدم', role: 'user', pin: '0000' }
-      ],
+      users: [admin, staff],
       items: [], batches: [], movements: [], counts: [], audit: [],
       receipts: {}, settings: { alertDays: 90, setupDone: false }
     };
@@ -124,7 +149,22 @@
       S.settings.alertDays = n;
     }
     if (d.setupDone != null) S.settings.setupDone = !!d.setupDone;
-    if (d.pin) user.pin = String(d.pin);
+    const changePin = (target, pin, label) => {
+      if (pin == null || pin === '') return;
+      const v = String(pin).trim();
+      if (v.length < 4) throw new Error('الرقم السري ' + label + ' قصير. اكتب 4 خانات على الأقل.');
+      if (DEFAULT_PINS.includes(v))
+        throw new Error('هذا رقم تجريبي معروف. اختر رقمًا سريًا جديدًا غير الافتراضي.');
+      setPin(target, v);
+    };
+    if (d.pin && d.userPin && String(d.pin).trim() === String(d.userPin).trim())
+      throw new Error('رقم المدير ورقم المستخدم واحد. اختر رقمين مختلفين حتى لا تختلط الصلاحيات.');
+    changePin(user, d.pin, 'للمدير');
+    if (d.userPin) {
+      const staff = S.users.find(u => u.role === 'user');
+      if (!staff) throw new Error('لا يوجد مستخدم عادي لتغيير رقمه السري.');
+      changePin(staff, d.userPin, 'للمستخدم');
+    }
     audit(S, user, 'تغيير إعدادات', '');
     return S.settings;
   }
@@ -193,6 +233,9 @@
     for (const u of S.users) {
       if (typeof u.name !== 'string' || !u.name.trim()) bad('مستخدم بلا اسم.');
       if (!['admin', 'user'].includes(u.role)) bad('دور مستخدم غير معروف.');
+      if (u.pinHash != null && (typeof u.pinHash !== 'string' || !u.pinHash ||
+          typeof u.pinSalt !== 'string' || !u.pinSalt)) bad('بصمة الرقم السري لمستخدم تالفة.');
+      if (u.pinHash == null && u.pin == null) bad('مستخدم بلا رقم سري؛ لن يستطيع الدخول.');
     }
     if (!S.users.some(u => u.role === 'admin')) bad('لا يوجد مستخدم مدير؛ لن يستطيع أحد الاعتماد أو الإعدادات.');
     const itemIds = ids(S.items, 'صنف');
@@ -220,6 +263,8 @@
       if (!whIds.has(b.warehouseId)) bad('دفعة في مخزن غير موجود.');
       if (typeof b.qty !== 'number' || !isFinite(b.qty)) bad('كمية دفعة غير رقمية.');
       if (b.qty < 0) bad('توجد دفعة بكمية سالبة (' + b.qty + ')؛ يلزم تصحيحها قبل الاستعادة.');
+      if (b.openingQty != null && (!isFinite(+b.openingQty) || +b.openingQty < 0))
+        bad('كمية افتتاحية لدفعة غير صحيحة.');
       for (const f of ['expiry', 'production', 'receivedAt'])
         if (b[f] && !validDate(b[f])) bad('تاريخ «' + f + '» في دفعة فاسد (' + b[f] + ').');
       if (b.production && b.expiry && !b.unknownExpiry && b.expiry <= b.production)
@@ -267,6 +312,14 @@
       S.schemaVersion = 2;
     }
     if (!S.receipts || typeof S.receipts !== 'object') S.receipts = {};
+    // ترقية: أي رقم سري نصي قديم يتحول لبصمة فور التحميل ولا يبقى في الحفظ التالي
+    // بذر قديم بلا openingQty وبلا حركات: الكمية الحالية هي الافتتاحية
+    if (!S.movements.length) for (const b of S.batches)
+      if (b.source === 'opening' && b.openingQty == null) b.openingQty = b.qty;
+    for (const u of S.users) if (u.pin != null) {
+      const wasDefault = DEFAULT_PINS.includes(String(u.pin));
+      setPin(u, u.pin); u.mustChangePin = wasDefault || !!u.mustChangePin;
+    }
     return S;
   }
   // استعادة نسخة احتياطية: للمدير فقط (شاشة الاسترداد عند تلف البيانات مسار منفصل)
@@ -434,7 +487,7 @@
     const mv = { id: uid('m'), date: d.date || today(), type: 'out_' + (d.type || 'sale'),
       itemId: d.itemId, warehouseId: d.warehouseId, qty, party: d.party || '',
       project: d.project || '', receipt: receipt || nextReceipt(S, d.warehouseId),
-      user: user.name, batches: plans.flatMap(p => p.plan.map(x => ({ ...x, itemId: p.itemId }))) };
+      user: user.name, composite: !!item.composite, batches: plans.flatMap(p => p.plan.map(x => ({ ...x, itemId: p.itemId }))) };
     S.movements.push(mv); audit(S, user, 'منصرف ' + (d.type || 'sale'), item.name + ' ×' + qty);
     return mv;
   }
@@ -621,7 +674,7 @@
       const c0 = { id: uid('m'), date: today(), type: 'correction', itemId: mv.itemId,
         warehouseId: mv.warehouseId, qty: mv.qty, party: mv.party, project: mv.project,
         receipt: nextReceipt(S, mv.warehouseId), user: user.name, batches: [],
-        originalId: mv.id, note: 'إلغاء طلب معلق' + (reason ? ': ' + reason : '') };
+        originalId: mv.id, originalType: mv.type, originalStatus: mv.status, note: 'إلغاء طلب معلق' + (reason ? ': ' + reason : '') };
       S.movements.push(c0); mv.cancelledBy = c0.id;
       audit(S, user, 'إلغاء طلب', mv.id); return c0;
     }
@@ -659,7 +712,8 @@
     const c = { id: uid('m'), date: today(), type: 'correction', itemId: mv.itemId,
       warehouseId: mv.warehouseId, qty: mv.qty, party: mv.party, project: mv.project,
       receipt: nextReceipt(S, mv.warehouseId), user: user.name, batches: (inMv || mv).batches || [],
-      originalId: mv.id, note: 'تصحيح/إلغاء للحركة ' + (mv.receipt || mv.id) + (reason ? ': ' + reason : '') };
+      // أصل التصحيح هو حركة الدخول المرتبطة إن وجدت، لأنها ما يصل الخادم فعلًا
+      originalId: inMv ? inMv.id : mv.id, originalType: mv.type, originalStatus: mv.status || 'applied', note: 'تصحيح/إلغاء للحركة ' + (mv.receipt || mv.id) + (reason ? ': ' + reason : '') };
     S.movements.push(c);
     mv.cancelledBy = c.id;
     if (linkedReq && linkedReq.id !== mv.id) { linkedReq.cancelledBy = c.id; linkedReq.status = 'cancelled'; }
@@ -835,7 +889,7 @@
     deactivateItem, setItemMin, updateSettings, assertAdmin, transact, normalizeReceipt, validDate,
     receive, issue, transfer, requestAdjust, approveAdjust, createCount, approveCount, cancelCount,
     cancelMovement, undoLast, lastUndoable, setOpeningExpiry,
-    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid };
+    balance, available, nearestExpiry, alerts, abStatus, abReport, expiryReport, dateRange, searchSort, fefoPlan, isExpired, today, uid, verifyPin, hashPin };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.Sudaroof = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -341,5 +341,142 @@ const recv = (t, item, qty, receipt, expiry) => L.receive(t.st, t.us,
   ok('صرف متزامن فوق رصيد الخادم تعارض لا سالب', plan3.conflicts.length === 1 &&
     Object.values(plan3.balances).every(v => v >= 0));
 }
+
+// ===== إصلاحات فحص نابليون c5bd39b =====
+{
+  const Sync = require('./sync-core.js');
+  const fs = require('fs');
+  // دفعات افتتاحية لنفس الصنف والمخزن بمعرفات مستقلة لا تضيع
+  const stOpen = { batches: [
+      { id: 'b1', itemId: 'i1', warehouseId: 'w1', qty: 3, openingQty: 10, source: 'opening', receivedAt: '2026-01-01', expiry: '2027-01-01' },
+      { id: 'b2', itemId: 'i1', warehouseId: 'w1', qty: 7, openingQty: 7, source: 'opening', receivedAt: '2026-01-01', expiry: '2028-01-01' }],
+    movements: [] };
+  const pendOpen = Sync.pendingMovements(stOpen, []);
+  ok('دفعتان افتتاحيتان بمعرفين مختلفين', pendOpen.length === 2 && pendOpen[0].id !== pendOpen[1].id);
+  const planOpen = Sync.planSync({}, pendOpen, []);
+  ok('رصيد افتتاحي مجموع الدفعتين 17', planOpen.balances['i1@w1'] === 17 && planOpen.conflicts.length === 0);
+  // تالف غير معتمد: تعارض لا applied صامت، والمعتمد يخصم
+  const dmg = status => [{ id: 'd1', type: 'req_damaged', status, itemId: 'i1', warehouseId: 'w1', qty: 2, batches: [{ itemId: 'i1', qty: 2 }] }];
+  ok('تالف بلا حالة تعارض بلا خصم', Sync.planSync({ 'i1@w1': 5 }, dmg(undefined), []).conflicts.length === 1 &&
+    Sync.planSync({ 'i1@w1': 5 }, dmg(undefined), []).balances['i1@w1'] === 5);
+  ok('تالف معلق تعارض', Sync.planSync({ 'i1@w1': 5 }, dmg('pending'), []).applied.length === 0);
+  const dmgSpoof = dmg(undefined); dmgSpoof[0].approvedBy = 'مزور';
+  ok('approvedBy وحده لا يعتمد التالف', Sync.planSync({ 'i1@w1': 5 }, dmgSpoof, []).applied.length === 0);
+  ok('تالف معتمد يخصم', Sync.planSync({ 'i1@w1': 5 }, dmg('approved'), []).balances['i1@w1'] === 3);
+  // أنواع مفتوحة البادئة مرفوضة
+  for (const t of ['in_evil', 'out_evil', 'transfer_evil', 'correction_evil', 'req_return'])
+    ok('نوع مرفوض ' + t, Sync.planSync({}, [{ id: 'x1', type: t, itemId: 'i1', warehouseId: 'w1', qty: 1 }], []).conflicts.length === 1);
+  // تحويل بلا وجهة أو لوجهة نفسها: لا item@undefined
+  const tr = to => Sync.planSync({ 'i1@w1': 5 },
+    [{ id: 't1', type: 'transfer', itemId: 'i1', warehouseId: 'w1', toWarehouseId: to, qty: 2, batches: [{ itemId: 'i1', qty: 2 }] }], []);
+  ok('تحويل بلا وجهة تعارض ولا undefined', tr(undefined).conflicts.length === 1 &&
+    !Object.keys(tr(undefined).balances).some(k => k.includes('undefined')));
+  ok('تحويل لنفس المخزن تعارض', tr('w1').conflicts.length === 1);
+  ok('تحويل صحيح ينقل', tr('w2').balances['i1@w1'] === 3 && tr('w2').balances['i1@w2'] === 2);
+  // تصحيح يعكس الأصل فعليًا
+  const outMv = { id: 'o1', type: 'out_sale', itemId: 'i1', warehouseId: 'w1', qty: 4, batches: [{ itemId: 'i1', qty: 4 }] };
+  const corr = { id: 'c1', type: 'correction', itemId: 'i1', warehouseId: 'w1', qty: 4, originalId: 'o1', batches: [{ itemId: 'i1', qty: 4 }] };
+  ok('تصحيح صرف يعيد الرصيد', Sync.planSync({ 'i1@w1': 6 }, [corr], ['o1'], [outMv]).balances['i1@w1'] === 10);
+  const inMv = { id: 'n1', type: 'in_supplier', itemId: 'i1', warehouseId: 'w1', qty: 4, batches: [{ itemId: 'i1', qty: 4 }] };
+  ok('تصحيح وارد يخصم', Sync.planSync({ 'i1@w1': 10 },
+    [{ ...corr, id: 'c2', originalId: 'n1' }], ['n1'], [inMv]).balances['i1@w1'] === 6);
+  ok('تصحيح وارد بعد صرف جزء تعارض لا سالب', Sync.planSync({ 'i1@w1': 2 },
+    [{ ...corr, id: 'c3', originalId: 'n1' }], ['n1'], [inMv]).conflicts.length === 1);
+  const trMv = { id: 't9', type: 'transfer', itemId: 'i1', warehouseId: 'w1', toWarehouseId: 'w2', qty: 3, batches: [{ itemId: 'i1', qty: 3 }] };
+  const planCorrTr = Sync.planSync({ 'i1@w1': 2, 'i1@w2': 3 },
+    [{ ...corr, id: 'c4', qty: 3, originalId: 't9', batches: [{ itemId: 'i1', qty: 3 }] }], ['t9'], [trMv]);
+  ok('تصحيح تحويل يعيد للمصدر', planCorrTr.balances['i1@w1'] === 5 && planCorrTr.balances['i1@w2'] === 0);
+  ok('تصحيح مكرر تعارض', Sync.planSync({ 'i1@w1': 10 }, [{ ...corr, id: 'c5' }], ['o1'],
+    [outMv, { id: 'c0', type: 'correction', originalId: 'o1' }]).conflicts.length === 1);
+  ok('تصحيح بلا أصل معروف تعارض بحل للمدير', /تجاهل/.test(
+    Sync.planSync({}, [{ ...corr, id: 'c6', originalId: 'ghost' }], [], []).conflicts[0].reason));
+  ok('إلغاء طلب معلق تصحيح بلا أثر يطبق', Sync.planSync({ 'i1@w1': 5 },
+    [{ ...corr, id: 'c7', originalId: 'r1', originalType: 'req_damaged', originalStatus: 'pending', batches: [] }], [], []).applied.length === 1);
+  // طلب مرتجع لا يدخل queue (أثره in_return)
+  ok('req_return خارج queue المزامنة', Sync.pendingMovements(
+    { batches: [], movements: [{ id: 'r2', type: 'req_return', status: 'approved' },
+      { id: 'n2', type: 'in_return', status: undefined }] }, []).map(m => m.id).join() === 'n2');
+  // PIN: بصمة لا نص، ترقية قديم، رفض افتراضي، تغيير رقم المستخدم
+  const SP = L.createState();
+  ok('PIN الافتراضي بصمة لا نص ويطلب تغييرًا', !JSON.stringify(SP.users).includes('"pin":') &&
+    SP.users.every(u => u.pinHash && u.mustChangePin));
+  ok('verifyPin يقبل الصحيح ويرفض الخاطئ', L.verifyPin(SP.users[0], '1234') && !L.verifyPin(SP.users[0], '9999'));
+  const legacy = L.createState(); legacy.users[0] = { id: 'u1', name: 'المدير', role: 'admin', pin: '1234' };
+  L.migrateState(legacy);
+  ok('ترقية PIN نصي قديم لبصمة', !('pin' in legacy.users[0]) && L.verifyPin(legacy.users[0], '1234') &&
+    legacy.users[0].mustChangePin === true);
+  throws('رفض إعادة الرقم التجريبي', () => L.updateSettings(SP, SP.users[0], { pin: '1234' }));
+  throws('رفض رقم قصير', () => L.updateSettings(SP, SP.users[0], { pin: '12' }));
+  L.updateSettings(SP, SP.users[0], { pin: '9876', userPin: '6543' });
+  ok('تغيير رقمي المدير والمستخدم يلغي طلب التغيير', SP.users.every(u => !u.mustChangePin) &&
+    L.verifyPin(SP.users[0], '9876') && L.verifyPin(SP.users[1], '6543'));
+  // نشر وEXE وSW: قوائم سماح ومسارات داخل الحزمة وكاش متجدد
+  const pub = require('./build-public.js');
+  ok('public قائمة سماح بلا اختبارات/مستندات', pub.FILES.every(f => fs.existsSync('public/' + f)) &&
+    !fs.existsSync('public/test.js') && !fs.existsSync('public/README.md') && !fs.existsSync('public/desktop'));
+  const deskPkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
+  ok('EXE يضم app/** لا ../ المستبعدة', deskPkg.build.files.includes('app/**/*') &&
+    !deskPkg.build.files.some(f => f.startsWith('../')) && fs.existsSync('desktop/app/index.html'));
+  const sw = fs.readFileSync('sw.js', 'utf8');
+  ok('SW كاش بإصدار وحذف قديم وشبكة أولًا', !sw.includes('sudaroof-v3') &&
+    sw.includes('caches.delete') && sw.includes('skipWaiting'));
+  const fn = fs.readFileSync('functions/api/sync.js', 'utf8');
+  ok('خادم المزامنة قفل وbatch ذري', fn.includes('sync_lock') && fn.includes('DB.batch') &&
+    fn.includes('dismissedIds'));
+  ok('لا تلميح PIN في شاشة الدخول', !fs.readFileSync('index.html', 'utf8').includes('المدير 1234'));
+}
+
+
+// ===== إصلاحات لجنة ما بعد نابليون =====
+{
+  const Sync = require('./sync-core.js');
+  const fs = require('fs');
+  // تصحيح مزور الأجزاء يعكس الأصل فقط
+  const outMv = { id: 'o9', type: 'out_sale', itemId: 'i1', warehouseId: 'w1', qty: 4, batches: [{ itemId: 'i1', qty: 4 }] };
+  const forged = { id: 'cf', type: 'correction', itemId: 'i1', warehouseId: 'w1', qty: 4, originalId: 'o9',
+    batches: [{ itemId: 'evil', qty: 1000000 }] };
+  ok('تصحيح مزور الأجزاء يعكس 4 فقط', Sync.planSync({ 'i1@w1': 6 }, [forged], ['o9'], [outMv]).balances['i1@w1'] === 10);
+  ok('ادعاء pending على أصل مطبق لا يلغي العكس', Sync.planSync({ 'i1@w1': 6 },
+    [{ ...forged, id: 'cf2', originalType: 'req_damaged', originalStatus: 'pending', batches: [] }],
+    ['o9'], [outMv]).balances['i1@w1'] === 10);
+  ok('وارد بأجزاء صنف آخر مرفوض', Sync.planSync({}, [{ id: 'w9', type: 'in_supplier', itemId: 'i1',
+    warehouseId: 'w1', qty: 5, batches: [{ itemId: 'i2', qty: 5 }] }], []).conflicts.length === 1);
+  ok('صرف عادي مجموع أجزائه لا يساوي كميته مرفوض', Sync.planSync({ 'i1@w1': 100 },
+    [{ id: 'w10', type: 'out_sale', itemId: 'i1', warehouseId: 'w1', qty: 100,
+      batches: [{ itemId: 'i1', qty: 1 }] }], []).conflicts.length === 1);
+  ok('كمية نصية أو منطقية مرفوضة', Sync.planSync({}, [{ id: 'w11', type: 'in_supplier', itemId: 'i1',
+    warehouseId: 'w1', qty: '5' }], []).conflicts.length === 1 &&
+    Sync.planSync({}, [{ id: 'w12', type: 'in_supplier', itemId: 'i1', warehouseId: 'w1', qty: true }], []).conflicts.length === 1);
+  ok('صرف معلق مرسل مباشرة مرفوض', Sync.planSync({ 'i1@w1': 5 },
+    [{ id: 'w13', type: 'out_sale', status: 'pending', itemId: 'i1', warehouseId: 'w1', qty: 1 }], []).conflicts.length === 1);
+  // إلغاء مرتجع معتمد من الطلب: أصل التصحيح حركة الدخول، والخادم يطابق المحلي
+  const SR = L.createState(), adR = SR.users[0], usR = SR.users[1];
+  const itR = L.addItem(SR, adR, { name: 'صنف مرتجع', unit: 'جردل', hasExpiry: false });
+  L.receive(SR, usR, { itemId: itR.id, warehouseId: 'w1', qty: 10, receiptNo: 'RR1' });
+  const reqR = L.requestAdjust(SR, usR, { kind: 'return', itemId: itR.id, warehouseId: 'w1', qty: 3, receiptNo: 'RR2' });
+  L.approveAdjust(SR, adR, reqR.id, true);
+  L.cancelMovement(SR, adR, reqR.id, '');
+  const pendR = Sync.pendingMovements(SR, []);
+  const planR = Sync.planSync({}, pendR, []);
+  ok('إلغاء مرتجع من الطلب: خادم=محلي=10 بلا تعارض', L.balance(SR, itR.id, 'w1') === 10 &&
+    planR.balances[itR.id + '@w1'] === 10 && planR.conflicts.length === 0);
+  // إلغاء تالف معتمد قبل المزامنة يتعادل
+  const SD = L.createState(), adD = SD.users[0], usD = SD.users[1];
+  const itD = L.addItem(SD, adD, { name: 'صنف تالف', unit: 'جردل', hasExpiry: false });
+  L.receive(SD, usD, { itemId: itD.id, warehouseId: 'w1', qty: 10, receiptNo: 'DD1' });
+  const reqD = L.requestAdjust(SD, usD, { kind: 'damaged', itemId: itD.id, warehouseId: 'w1', qty: 2 });
+  L.approveAdjust(SD, adD, reqD.id, true);
+  L.cancelMovement(SD, adD, reqD.id, '');
+  const planD = Sync.planSync({}, Sync.pendingMovements(SD, []), []);
+  ok('إلغاء تالف معتمد قبل المزامنة: خادم=محلي=10', planD.balances[itD.id + '@w1'] === 10 && planD.conflicts.length === 0);
+  const fn = fs.readFileSync('functions/api/sync.js', 'utf8');
+  ok('خادم: json_each بمعامل واحد وCORS وتجاهل لتعارض موجود فقط',
+    fn.includes('json_each') && fn.includes('onRequestOptions') && fn.includes('sync_conflicts WHERE id IN'));
+  const sw2 = fs.readFileSync('sw.js', 'utf8');
+  ok('SW يخزّن الناجح فقط وfallback للتنقل فقط', sw2.includes('res.ok') && sw2.includes("mode === 'navigate'"));
+  throws('رقما المدير والمستخدم متطابقان مرفوضان', () => {
+    const SX = L.createState(); L.updateSettings(SX, SX.users[0], { pin: '9876', userPin: '9876' }); });
+}
+
 console.log('\nالمجموع النهائي: ' + pass + ' pass, ' + fail + ' fail');
 process.exit(fail ? 1 : 0);

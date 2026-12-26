@@ -2,7 +2,7 @@
 # لا أسرار هنا؛ الأسرار توضع في إعدادات Cloudflare فقط.
 name = "sudaroof"
 compatibility_date = "2026-12-26"
-pages_build_output_dir = "."
+pages_build_output_dir = "public"
 
 [[d1_databases]]
 binding = "DB"

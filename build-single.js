@@ -12,4 +12,5 @@ for (const f of ['logic.js', 'seed.js', 'sync-core.js', 'sync.js', 'app.js']) {
 }
 const out = path.join(dir, '..', 'your_files', 'sudaroof.html');
 fs.writeFileSync(out, html);
+fs.writeFileSync(path.join(dir, 'sudaroof.html'), html); // نسخة المستودع تبقى حديثة
 console.log('built', out, html.length, 'bytes');

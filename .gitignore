@@ -13,3 +13,5 @@ sudaroof-backup*.json
 desktop/node_modules/
 desktop/dist/
 desktop/package-lock.json
+desktop/app/
+public/.DS_Store
